@@ -17,31 +17,35 @@ final class BehaviourEngine {
     private(set) var activeFocusSession: FocusSession?
     private(set) var focusElapsedSeconds: TimeInterval = 0
 
+    /// Optional predicate used by the periodic loop to skip background
+    /// evaluations while tracking is paused or idle.
+    @ObservationIgnored var shouldSkipBackgroundEvaluation: (() -> Bool)?
+
     // Settings
     var warningsEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(warningsEnabled, forKey: "behaviour.warningsEnabled")
+            defaults.set(warningsEnabled, forKey: "behaviour.warningsEnabled")
             if !warningsEnabled { activeWarning = nil }
         }
     }
 
     var distractionWarningMinutes: Double {
-        didSet { UserDefaults.standard.set(distractionWarningMinutes, forKey: "behaviour.distractWarnMin") }
+        didSet { defaults.set(distractionWarningMinutes, forKey: "behaviour.distractWarnMin") }
     }
 
     var notificationsEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(notificationsEnabled, forKey: "behaviour.notifications")
+            defaults.set(notificationsEnabled, forKey: "behaviour.notifications")
             if notificationsEnabled { requestNotificationPermissionIfNeeded() }
         }
     }
 
     var snoozeMinutes: Double {
-        didSet { UserDefaults.standard.set(snoozeMinutes, forKey: "behaviour.snoozeMinutes") }
+        didSet { defaults.set(snoozeMinutes, forKey: "behaviour.snoozeMinutes") }
     }
 
     var defaultFocusMinutes: Double {
-        didSet { UserDefaults.standard.set(defaultFocusMinutes, forKey: "behaviour.focusMinutes") }
+        didSet { defaults.set(defaultFocusMinutes, forKey: "behaviour.focusMinutes") }
     }
 
     var focusRemainingSeconds: TimeInterval {
@@ -54,30 +58,48 @@ final class BehaviourEngine {
         return min(1, focusElapsedSeconds / session.plannedDuration)
     }
 
+    /// `UNUserNotificationCenter.current()` aborts with an Objective-C exception
+    /// (`bundleProxyForCurrentProcess is nil`) when invoked from an unbundled
+    /// executable such as `swift run`. Gate every call behind this check.
+    static var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
     private let store: ActivityStore
+    private let defaults: UserDefaults
     private var loopTask: Task<Void, Never>?
     private var focusClockTask: Task<Void, Never>?
     private var lastWarningSegmentID: UUID?
     private var lastNotificationAt: Date?
     private var didSeedDefaults = false
+    private var isStartingFocusSession = false
+    private var isFinishingFocusSession = false
 
-    init(store: ActivityStore = .shared) {
+    init(store: ActivityStore = .shared, defaults: UserDefaults = .standard) {
         self.store = store
-        warningsEnabled = (UserDefaults.standard.object(forKey: "behaviour.warningsEnabled") as? Bool) ?? true
-        distractionWarningMinutes = (UserDefaults.standard.object(forKey: "behaviour.distractWarnMin") as? Double) ?? 8
-        notificationsEnabled = (UserDefaults.standard.object(forKey: "behaviour.notifications") as? Bool) ?? true
-        snoozeMinutes = (UserDefaults.standard.object(forKey: "behaviour.snoozeMinutes") as? Double) ?? 20
-        defaultFocusMinutes = (UserDefaults.standard.object(forKey: "behaviour.focusMinutes") as? Double) ?? 25
+        self.defaults = defaults
+        warningsEnabled = (defaults.object(forKey: "behaviour.warningsEnabled") as? Bool) ?? true
+        distractionWarningMinutes = (defaults.object(forKey: "behaviour.distractWarnMin") as? Double) ?? 8
+        notificationsEnabled = (defaults.object(forKey: "behaviour.notifications") as? Bool) ?? true
+        snoozeMinutes = (defaults.object(forKey: "behaviour.snoozeMinutes") as? Double) ?? 20
+        defaultFocusMinutes = (defaults.object(forKey: "behaviour.focusMinutes") as? Double) ?? 25
     }
 
-    func start() {
-        requestNotificationPermissionIfNeeded()
+    func start(requestNotificationAuthorization: Bool = true) {
+        if requestNotificationAuthorization {
+            requestNotificationPermissionIfNeeded()
+        }
         Task { await restoreFocusSession() }
         guard loopTask == nil else { return }
         loopTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(6))
             while !Task.isCancelled {
-                await self?.evaluate(triggerWarnings: true)
+                if let self {
+                    let hasLiveWork = self.activeFocusSession != nil || self.activeWarning != nil
+                    if hasLiveWork || self.shouldSkipBackgroundEvaluation?() != true {
+                        await self.evaluate(triggerWarnings: true)
+                    }
+                }
                 try? await Task.sleep(for: .seconds(12))
             }
         }
@@ -97,7 +119,10 @@ final class BehaviourEngine {
     // MARK: - Focus sessions
 
     func startFocusSession(title: String? = nil, durationMinutes: Double? = nil) async {
-        guard activeFocusSession == nil else { return }
+        guard activeFocusSession == nil, !isStartingFocusSession else { return }
+        isStartingFocusSession = true
+        defer { isStartingFocusSession = false }
+
         let minutes = max(1, durationMinutes ?? defaultFocusMinutes)
         let cleanedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionTitle = cleanedTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "Focus session"
@@ -108,8 +133,16 @@ final class BehaviourEngine {
 
         do {
             lastError = nil
-            try await store.upsertFocusSession(session)
-            activeFocusSession = session
+            // Atomically enforce single active focus session inside the store.
+            guard let started = try await store.startFocusSessionIfNoneActive(session) else {
+                activeFocusSession = try await store.activeFocusSession()
+                if let existing = activeFocusSession {
+                    focusElapsedSeconds = existing.duration()
+                    startFocusClock()
+                }
+                return
+            }
+            activeFocusSession = started
             focusElapsedSeconds = 0
             startFocusClock()
             if let warning = activeWarning {
@@ -136,7 +169,9 @@ final class BehaviourEngine {
                 try await store.upsertInsight(record)
             }
             await evaluate(triggerWarnings: false)
-        } catch { }
+        } catch {
+            lastError = "Could not complete recommendation: \(error.localizedDescription)"
+        }
     }
 
     private func restoreFocusSession() async {
@@ -150,7 +185,9 @@ final class BehaviourEngine {
                 focusElapsedSeconds = session.duration()
                 startFocusClock()
             }
-        } catch { }
+        } catch {
+            lastError = "Could not restore focus session: \(error.localizedDescription)"
+        }
     }
 
     private func startFocusClock() {
@@ -169,8 +206,11 @@ final class BehaviourEngine {
     }
 
     private func finishFocusSession(status: FocusSessionStatus, endAt: Date) async {
-        guard var session = activeFocusSession else { return }
-        session.endAt = min(endAt, session.scheduledEndAt)
+        guard !isFinishingFocusSession, var session = activeFocusSession else { return }
+        isFinishingFocusSession = true
+        defer { isFinishingFocusSession = false }
+
+        session.endAt = max(session.startAt, min(endAt, session.scheduledEndAt))
         session.status = status
         do {
             try await store.upsertFocusSession(session)
@@ -192,76 +232,96 @@ final class BehaviourEngine {
 
     func saveGoal(_ goal: CreationGoal) async {
         do {
-            try await store.upsertGoal(goal)
+            var validated = goal
+            validated.targetValue = goal.metric.clamped(goal.targetValue)
+            try await store.upsertGoal(validated)
             goals = try await store.allGoals()
+            lastError = nil
             await evaluate(triggerWarnings: false)
-        } catch { }
+        } catch {
+            lastError = "Could not save goal: \(error.localizedDescription)"
+        }
     }
 
     func deleteGoal(_ goal: CreationGoal) async {
         do {
             try await store.deleteGoal(id: goal.id)
             goals = try await store.allGoals()
+            lastError = nil
             await evaluate(triggerWarnings: false)
-        } catch { }
+        } catch {
+            lastError = "Could not delete goal: \(error.localizedDescription)"
+        }
     }
 
     func saveProject(_ project: ProjectDefinition) async {
         do {
             try await store.upsertProject(project)
             projects = try await store.allProjects()
+            lastError = nil
             await evaluate(triggerWarnings: false)
-        } catch { }
+        } catch {
+            lastError = "Could not save project: \(error.localizedDescription)"
+        }
     }
 
     func deleteProject(_ project: ProjectDefinition) async {
         do {
             try await store.deleteProject(id: project.id)
             projects = try await store.allProjects()
+            lastError = nil
             await evaluate(triggerWarnings: false)
-        } catch { }
+        } catch {
+            lastError = "Could not delete project: \(error.localizedDescription)"
+        }
     }
 
     func dismissWarning(_ warning: BehaviourWarning) async {
         var updated = warning
         updated.dismissed = true
-        try? await store.upsertWarning(updated)
-        if activeWarning?.id == warning.id { activeWarning = nil }
-        recentWarnings = (try? await store.recentWarnings(limit: 20)) ?? recentWarnings
+        do {
+            try await store.upsertWarning(updated)
+            if activeWarning?.id == warning.id { activeWarning = nil }
+            recentWarnings = try await store.recentWarnings(limit: 20)
+        } catch {
+            lastError = "Could not dismiss warning: \(error.localizedDescription)"
+        }
     }
 
     func snoozeWarning(_ warning: BehaviourWarning) async {
         var updated = warning
         updated.snoozedUntil = Date().addingTimeInterval(snoozeMinutes * 60)
-        try? await store.upsertWarning(updated)
-        if activeWarning?.id == warning.id { activeWarning = nil }
-        recentWarnings = (try? await store.recentWarnings(limit: 20)) ?? recentWarnings
+        do {
+            try await store.upsertWarning(updated)
+            if activeWarning?.id == warning.id { activeWarning = nil }
+            recentWarnings = try await store.recentWarnings(limit: 20)
+        } catch {
+            lastError = "Could not snooze warning: \(error.localizedDescription)"
+        }
     }
 
-    func seedDefaultsIfNeeded() async {
+    func seedDefaultsIfNeeded() async throws {
         guard !didSeedDefaults else { return }
-        didSeedDefaults = true
-        do {
-            try await store.loadIfNeeded()
-            let existingGoals = try await store.allGoals()
-            let defaultsSeededKey = "behaviour.defaultGoalsSeeded"
-            if !UserDefaults.standard.bool(forKey: defaultsSeededKey) {
-                if existingGoals.isEmpty {
-                    let defaults = [
-                        CreationGoal(title: "Deep work", metric: .deepWorkMinutes, targetValue: 120),
-                        CreationGoal(title: "Creation time", metric: .creationMinutes, targetValue: 90),
-                        CreationGoal(title: "Distraction cap", metric: .maxDistractionMinutes, targetValue: 45),
-                        CreationGoal(title: "Focus score", metric: .focusScore, targetValue: 65),
-                    ]
-                    for goal in defaults {
-                        try await store.upsertGoal(goal)
-                    }
+        try await store.loadIfNeeded()
+        let existingGoals = try await store.allGoals()
+        let defaultsSeededKey = "behaviour.defaultGoalsSeeded"
+        if !defaults.bool(forKey: defaultsSeededKey) {
+            if existingGoals.isEmpty {
+                let defaultGoals = [
+                    CreationGoal(title: "Deep work", metric: .deepWorkMinutes, targetValue: 120),
+                    CreationGoal(title: "Creation time", metric: .creationMinutes, targetValue: 90),
+                    CreationGoal(title: "Distraction cap", metric: .maxDistractionMinutes, targetValue: 45),
+                    CreationGoal(title: "Focus score", metric: .focusScore, targetValue: 65),
+                ]
+                for goal in defaultGoals {
+                    try await store.upsertGoal(goal)
                 }
-                UserDefaults.standard.set(true, forKey: defaultsSeededKey)
             }
-            goals = try await store.allGoals()
-            projects = try await store.allProjects()
-        } catch { }
+            defaults.set(true, forKey: defaultsSeededKey)
+        }
+        goals = try await store.allGoals()
+        projects = try await store.allProjects()
+        didSeedDefaults = true
     }
 
     // MARK: - Core evaluation
@@ -275,10 +335,8 @@ final class BehaviourEngine {
         }
 
         do {
-            await seedDefaultsIfNeeded()
+            try await seedDefaultsIfNeeded()
 
-            // One hop to the store actor; all the heavy analysis happens there
-            // rather than on the main thread.
             let inputs = try await store.behaviourInputs()
 
             goals = inputs.goals
@@ -310,9 +368,6 @@ final class BehaviourEngine {
                 )
             }
 
-            // Pick the displayed warning through the single eligibility rule, so
-            // disabling warnings or a global snooze can never be bypassed by a
-            // different active warning sitting in the list.
             let active = displayableWarning(from: recentWarnings)
             activeWarning = active
 
@@ -334,13 +389,99 @@ final class BehaviourEngine {
         }
     }
 
-    /// The one rule for what may be shown right now: nothing while warnings are
-    /// disabled, nothing while any warning holds a global snooze, otherwise the
-    /// newest still-active warning. Used for both display and auto-dismissal.
     private func displayableWarning(from warnings: [BehaviourWarning]) -> BehaviourWarning? {
         guard warningsEnabled else { return nil }
         if warnings.contains(where: { ($0.snoozedUntil ?? .distantPast) > .now }) { return nil }
         return warnings.first(where: \.isActive)
+    }
+
+    struct WarningCandidate: Sendable {
+        var priority: Int
+        var severity: WarningSeverity
+        var title: String
+        var message: String
+        var domain: String?
+        var appName: String?
+        var segmentID: UUID?
+    }
+
+    static func selectWarningCandidate(
+        openSegment open: ActivitySegment?,
+        distractionWarningMinutes: Double,
+        todayDistractMinutes: Double,
+        goalProgress: [GoalProgress],
+        hasActiveFocusSession: Bool,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> WarningCandidate? {
+        var candidates: [WarningCandidate] = []
+
+        // 1) Daily distraction cap exceeded (highest priority, day-scoped — no segmentID).
+        if let cap = goalProgress.first(where: { $0.goal.metric == .maxDistractionMinutes && $0.goal.isEnabled }),
+           !cap.isMet {
+            candidates.append(
+                WarningCandidate(
+                    priority: 300,
+                    severity: .critical,
+                    title: "Distraction cap exceeded",
+                    message: String(
+                        format: "Today’s distraction is %.0f min (cap %.0f). Time to switch to deep work.",
+                        cap.currentValue,
+                        cap.goal.targetValue
+                    ),
+                    domain: nil,
+                    appName: nil,
+                    segmentID: nil
+                )
+            )
+        }
+
+        // 2) Active distraction segment exceeding threshold (segment-scoped).
+        if let open, open.sessionKind == .distraction || open.category == .entertainment {
+            let (dayStart, dayEnd) = AnalyticsService.dayInterval(for: now, calendar: calendar)
+            let minutes = AnalyticsService.clippedDuration(open, dayStart: dayStart, dayEnd: dayEnd, now: now) / 60
+            if minutes >= distractionWarningMinutes {
+                let severity: WarningSeverity = minutes >= distractionWarningMinutes * 2 ? .critical : .caution
+                let label = open.domain ?? open.appName
+                candidates.append(
+                    WarningCandidate(
+                        priority: severity == .critical ? 250 : 200,
+                        severity: severity,
+                        title: "Still on \(label)?",
+                        message: "You've been in a distraction session for \(Int(minutes)) minutes. Return to a creation block?",
+                        domain: open.domain,
+                        appName: open.appName,
+                        segmentID: open.id
+                    )
+                )
+            }
+        }
+
+        // 3) Deep work goal lagging late in the day (day-scoped — no segmentID).
+        let hour = calendar.component(.hour, from: now)
+        if hour >= 16,
+           !hasActiveFocusSession,
+           let deepGoal = goalProgress.first(where: { $0.goal.metric == .deepWorkMinutes && $0.goal.isEnabled }),
+           deepGoal.ratio < 0.4,
+           todayDistractMinutes > deepGoal.currentValue {
+            candidates.append(
+                WarningCandidate(
+                    priority: 100,
+                    severity: .caution,
+                    title: "Deep work behind",
+                    message: String(
+                        format: "Deep work %.0f/%.0f min and distraction is winning. Start a focus block now.",
+                        deepGoal.currentValue,
+                        deepGoal.goal.targetValue
+                    ),
+                    domain: nil,
+                    appName: nil,
+                    segmentID: nil
+                )
+            )
+        }
+
+        return candidates.max { $0.priority < $1.priority }
     }
 
     private func maybeEmitDistractionWarning(
@@ -350,70 +491,17 @@ final class BehaviourEngine {
     ) async {
         guard warningsEnabled else { return }
 
-        // Snooze global if any warning still snoozed.
         if recentWarnings.contains(where: { ($0.snoozedUntil ?? .distantPast) > .now }) {
             return
         }
 
-        let currentIsDistraction = open.map {
-            $0.sessionKind == .distraction || $0.category == .entertainment
-        } ?? false
-
-        var shouldWarn = false
-        var severity: WarningSeverity = .caution
-        var title = "Distraction alert"
-        var message = ""
-        var domain = open?.domain
-        var appName = open?.appName
-        var segmentID = open?.id
-
-        if currentIsDistraction, let open {
-            let minutes = open.duration / 60
-            if minutes >= distractionWarningMinutes {
-                shouldWarn = true
-                severity = minutes >= distractionWarningMinutes * 2 ? .critical : .caution
-                let label = open.domain ?? open.appName
-                title = "Still on \(label)?"
-                message = "You've been in a distraction session for \(Int(minutes)) minutes. Return to a creation block?"
-            }
-        }
-
-        // Daily distraction cap goals
-        if let cap = goalProgress.first(where: { $0.goal.metric == .maxDistractionMinutes && $0.goal.isEnabled }),
-           !cap.isMet {
-            shouldWarn = true
-            severity = .critical
-            title = "Distraction cap exceeded"
-            message = String(
-                format: "Today’s distraction is %.0f min (cap %.0f). Time to switch to deep work.",
-                cap.currentValue,
-                cap.goal.targetValue
-            )
-            domain = open?.domain
-            appName = open?.appName
-            segmentID = open?.id
-        }
-
-        // Deep work goal lagging late day with high distraction
-        let hour = Calendar.current.component(.hour, from: .now)
-        if hour >= 16,
-           activeFocusSession == nil,
-           let deepGoal = goalProgress.first(where: { $0.goal.metric == .deepWorkMinutes && $0.goal.isEnabled }),
-           deepGoal.ratio < 0.4,
-           todayDistractMinutes > deepGoal.currentValue {
-            shouldWarn = true
-            if severity != .critical { severity = .caution }
-            title = "Deep work behind"
-            message = String(
-                format: "Deep work %.0f/%.0f min and distraction is winning. Start a focus block now.",
-                deepGoal.currentValue,
-                deepGoal.goal.targetValue
-            )
-        }
-
-        guard shouldWarn else {
-            // The condition cleared: retire the warning that was being shown,
-            // through the same eligibility rule that selected it.
+        guard let candidate = Self.selectWarningCandidate(
+            openSegment: open,
+            distractionWarningMinutes: distractionWarningMinutes,
+            todayDistractMinutes: todayDistractMinutes,
+            goalProgress: goalProgress,
+            hasActiveFocusSession: activeFocusSession != nil
+        ) else {
             if let shown = displayableWarning(from: recentWarnings), shown.segmentID != nil {
                 await dismissWarning(shown)
             }
@@ -421,36 +509,35 @@ final class BehaviourEngine {
         }
 
         if recentWarnings.contains(where: {
-            $0.title == title && $0.isActive && Date().timeIntervalSince($0.createdAt) < 60 * 60
+            $0.title == candidate.title && $0.isActive && Date().timeIntervalSince($0.createdAt) < 60 * 60
         }) {
             return
         }
 
-        // Avoid spamming same segment.
-        if let segmentID, segmentID == lastWarningSegmentID,
+        if let segmentID = candidate.segmentID, segmentID == lastWarningSegmentID,
            let last = recentWarnings.first,
            Date().timeIntervalSince(last.createdAt) < 10 * 60 {
             return
         }
 
         let warning = BehaviourWarning(
-            severity: severity,
-            title: title,
-            message: message,
-            domain: domain,
-            appName: appName,
-            segmentID: segmentID
+            severity: candidate.severity,
+            title: candidate.title,
+            message: candidate.message,
+            domain: candidate.domain,
+            appName: candidate.appName,
+            segmentID: candidate.segmentID
         )
-        try? await store.upsertWarning(warning)
-        recentWarnings = (try? await store.recentWarnings(limit: 20)) ?? [warning]
-        lastWarningSegmentID = segmentID
-        postNotification(warning)
+        do {
+            try await store.upsertWarning(warning)
+            recentWarnings = try await store.recentWarnings(limit: 20)
+            lastWarningSegmentID = candidate.segmentID
+            postNotification(warning)
+        } catch {
+            lastError = "Could not save warning: \(error.localizedDescription)"
+        }
     }
 
-    /// Consecutive days ending today that cleared the deep-work bar.
-    ///
-    /// Takes a precomputed per-day table: analysing the full history once per day
-    /// of the streak turned every refresh into thirty passes over every segment.
     private func focusStreakDays(deepWorkByDay: [Date: TimeInterval]) -> Int {
         let cal = Calendar.current
         var streak = 0
@@ -469,13 +556,13 @@ final class BehaviourEngine {
         return streak
     }
 
-    private func requestNotificationPermissionIfNeeded() {
-        guard notificationsEnabled else { return }
+    func requestNotificationPermissionIfNeeded() {
+        guard notificationsEnabled, Self.canUseUserNotifications else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     private func postFocusCompletionNotification(_ session: FocusSession) {
-        guard notificationsEnabled else { return }
+        guard notificationsEnabled, Self.canUseUserNotifications else { return }
         let content = UNMutableNotificationContent()
         content.title = "Focus session complete"
         content.body = "You completed \(Int(session.plannedDuration / 60)) minutes on \(session.title)."
@@ -489,7 +576,7 @@ final class BehaviourEngine {
     }
 
     private func postNotification(_ warning: BehaviourWarning) {
-        guard notificationsEnabled else { return }
+        guard notificationsEnabled, Self.canUseUserNotifications else { return }
         if let lastNotificationAt, Date().timeIntervalSince(lastNotificationAt) < 15 * 60 {
             return
         }

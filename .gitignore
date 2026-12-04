@@ -8,6 +8,8 @@ for_everyday_people.md
 xcuserdata/
 Icon.icns
 lessons.md
+/report_by_gemini.md
+/report_by_oai.md
 
 # Lumen.zip is deliberately not ignored: it is the download linked from the
 # README, and it has to be committed at the repo root, outside .build/.

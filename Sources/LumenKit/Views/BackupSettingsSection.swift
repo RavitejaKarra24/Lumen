@@ -59,7 +59,7 @@ struct BackupSettingsSection: View {
             }
 
             Text(
-                "Each backup replaces \(BackupService.currentName) with everything recorded so far; the copy it replaces is kept as \(BackupService.previousName). Missed backups run on the next launch, after wake, or as soon as the connection returns. Backups include activity, tags, reports, goals, and captured content; preferences are stored separately."
+                "Each Mac saves to its own subfolder inside \(BackupService.folderName), keeping \(BackupService.currentName) and \(BackupService.previousName) so multiple Macs sharing Google Drive never overwrite each other. Backups include activity, tags, reports, goals, and captured content; preferences are stored separately."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -71,8 +71,15 @@ struct BackupSettingsSection: View {
             .foregroundStyle(.secondary)
 
             if backups.restorePending {
-                Label("Restore ready. Quit and reopen Lumen to apply it.", systemImage: "arrow.clockwise")
-                    .foregroundStyle(.orange)
+                HStack {
+                    Label("Restore ready. Quit and reopen Lumen to apply it.", systemImage: "arrow.clockwise")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Cancel Restore") {
+                        backups.cancelPendingRestore()
+                    }
+                    .disabled(backups.isBusy)
+                }
             }
             if let error = backups.lastError {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -101,7 +108,7 @@ struct BackupSettingsSection: View {
         if backups.isBusy {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("Backing up…")
+                Text(backups.activity.label)
             }
         } else if backups.isWaitingForNetwork {
             Label("Waiting for an internet connection", systemImage: "wifi.slash")

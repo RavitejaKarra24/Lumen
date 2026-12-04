@@ -98,6 +98,7 @@ enum NextBuildEngine {
         for interest in interests.prefix(5) {
             let alreadyCovered = projectScores.contains {
                 $0.project.name.localizedCaseInsensitiveContains(interest.topic)
+                    || $0.project.keywords.contains(where: { $0.caseInsensitiveCompare(interest.topic) == .orderedSame })
                     || $0.relatedTopics.contains(where: { $0.caseInsensitiveCompare(interest.topic) == .orderedSame })
             }
             if alreadyCovered { continue }
@@ -152,7 +153,10 @@ enum NextBuildEngine {
         }
 
         return bestByTitle.values
-            .sorted { $0.score > $1.score }
+            .sorted { lhs, rhs in
+                if lhs.score == rhs.score { return lhs.title < rhs.title }
+                return lhs.score > rhs.score
+            }
             .prefix(limit)
             .map { $0 }
     }
@@ -185,11 +189,6 @@ enum NextBuildEngine {
     }
 
     private static func formatHour(_ hour: Int) -> String {
-        var comps = DateComponents()
-        comps.hour = hour
-        let date = Calendar.current.date(from: comps) ?? Date()
-        let f = DateFormatter()
-        f.dateFormat = "ha"
-        return f.string(from: date).lowercased()
+        WeeklyPatternAnalyzer.formatHour(hour)
     }
 }

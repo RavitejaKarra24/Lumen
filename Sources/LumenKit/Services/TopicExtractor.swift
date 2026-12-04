@@ -2,6 +2,9 @@ import Foundation
 import NaturalLanguage
 
 enum TopicExtractor {
+    private static let urlRegex = try! NSRegularExpression(pattern: #"https?://\S+"#)
+    private static let punctuationRegex = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}\s\-+#./]"#)
+
     private static let stopwords: Set<String> = [
         "the", "and", "for", "with", "from", "that", "this", "have", "has", "was", "were",
         "are", "you", "your", "our", "their", "about", "into", "over", "under", "after",
@@ -17,18 +20,28 @@ enum TopicExtractor {
     /// Extract ranked topics from free text (titles, notes, page bodies).
     static func extract(from texts: [String], limit: Int = 8) -> [String] {
         var scores: [String: Double] = [:]
+        // Reuse one NLTagger instance across all input strings.
+        let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
+        let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .omitOther, .joinNames]
 
         for text in texts {
-            let cleaned = text
-                .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: #"[^\p{L}\p{N}\s\-+#./]"#, with: " ", options: .regularExpression)
+            guard !text.isEmpty else { continue }
+            let withoutURLs = urlRegex.stringByReplacingMatches(
+                in: text,
+                options: [],
+                range: NSRange(text.startIndex..<text.endIndex, in: text),
+                withTemplate: " "
+            )
+            let cleaned = punctuationRegex.stringByReplacingMatches(
+                in: withoutURLs,
+                options: [],
+                range: NSRange(withoutURLs.startIndex..<withoutURLs.endIndex, in: withoutURLs),
+                withTemplate: " "
+            )
+            guard !cleaned.isEmpty else { continue }
 
-            // Prefer NL tagger lemmas / nouns when available.
-            let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
             tagger.string = cleaned
-            let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .omitOther, .joinNames]
             tagger.enumerateTags(in: cleaned.startIndex..<cleaned.endIndex, unit: .word, scheme: .lexicalClass, options: options) { tag, range in
-                defer { }
                 let raw = String(cleaned[range])
                 let lemma = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma).0?.rawValue ?? raw
                 let token = normalize(lemma)
@@ -43,7 +56,6 @@ enum TopicExtractor {
                 case .adjective: weight = 1.3
                 default: weight = 0.8
                 }
-                // CamelCase / code-ish tokens get a boost.
                 if raw.contains(where: \.isUppercase), raw.contains(where: \.isLowercase) {
                     weight += 0.6
                 }
@@ -54,7 +66,6 @@ enum TopicExtractor {
                 return true
             }
 
-            // Multi-word phrases (bigrams) from title-like short strings.
             if cleaned.count < 120 {
                 let words = cleaned
                     .split { $0.isWhitespace || $0.isNewline }

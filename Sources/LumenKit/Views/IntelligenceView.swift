@@ -2,7 +2,7 @@ import SwiftUI
 
 struct IntelligenceView: View {
     @Environment(AppState.self) private var appState
-    @State private var selectedFilter: InsightKind? = nil
+    @State private var analysisTask: Task<Void, Never>?
 
     var body: some View {
         @Bindable var appState = appState
@@ -38,8 +38,18 @@ struct IntelligenceView: View {
             // analysis only. Fetching happens through the capture preference or
             // the explicit "Fetch content" action.
             if intel.report(for: appState.selectedDay) == nil {
-                Task { await appState.runIntelligence(for: appState.selectedDay, mode: .localOnly) }
+                scheduleLocalAnalysis(for: appState.selectedDay)
             }
+        }
+        .onDisappear {
+            analysisTask?.cancel()
+        }
+    }
+
+    private func scheduleLocalAnalysis(for day: Date) {
+        analysisTask?.cancel()
+        analysisTask = Task {
+            await appState.runIntelligence(for: day, mode: .localOnly)
         }
     }
 
@@ -55,7 +65,7 @@ struct IntelligenceView: View {
             Spacer()
             DayPickerBar(day: $appState.selectedDay) { day in
                 appState.selectDay(day)
-                Task { await appState.runIntelligence(for: day, mode: .localOnly) }
+                scheduleLocalAnalysis(for: day)
             }
             Button {
                 Task { await appState.runIntelligence(for: appState.selectedDay, mode: .full) }
@@ -87,9 +97,7 @@ struct IntelligenceView: View {
             return intel.progressLabel.isEmpty ? "Working…" : intel.progressLabel
         }
         if let at = intel.lastRunAt {
-            let f = DateFormatter()
-            f.timeStyle = .short
-            return "Last analyzed \(f.string(from: at))"
+            return "Last analyzed \(at.formatted(date: .omitted, time: .shortened))"
         }
         return "Content capture · classification · interests · ideas"
     }
@@ -106,14 +114,14 @@ struct IntelligenceView: View {
             )
             MetricCard(
                 title: "Actions",
-                value: "\(report?.actionItems.count ?? appState.actionInsights.count)",
+                value: "\(appState.actionInsights.count)",
                 subtitle: "Extracted next steps",
                 symbol: "checklist",
                 accent: .orange
             )
             MetricCard(
                 title: "Ideas",
-                value: "\(report?.ideas.count ?? appState.ideaInsights.count)",
+                value: "\(appState.ideaInsights.count)",
                 subtitle: "Captured sparks",
                 symbol: "lightbulb.fill",
                 accent: .yellow
@@ -142,7 +150,7 @@ struct IntelligenceView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func interestsCard(intel: IntelligenceService) -> some View {
@@ -193,7 +201,7 @@ struct IntelligenceView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private var classifiedCard: some View {
@@ -235,7 +243,7 @@ struct IntelligenceView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func ideasAndActions(intel: IntelligenceService) -> some View {
@@ -287,7 +295,7 @@ struct IntelligenceView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func capturesCard(intel: IntelligenceService) -> some View {
@@ -328,7 +336,7 @@ struct IntelligenceView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func statusChip(_ status: ContentStatus) -> some View {
@@ -349,14 +357,6 @@ struct IntelligenceView: View {
             .foregroundStyle(color)
     }
 
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-            }
-    }
 }
 
 struct InsightRow: View {
@@ -372,6 +372,7 @@ struct InsightRow: View {
                     .foregroundStyle(item.isCompleted ? .green : .secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.isCompleted ? "Mark incomplete" : "Mark complete")
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
@@ -392,12 +393,14 @@ struct InsightRow: View {
                     .foregroundStyle(item.isPinned ? Color.orange : Color.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.isPinned ? "Unpin insight" : "Pin insight")
             Button(role: .destructive, action: onDelete) {
                 Image(systemName: "trash")
                     .font(.caption)
                     .foregroundStyle(Color.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss insight")
         }
         .padding(.vertical, 4)
     }
@@ -407,40 +410,16 @@ struct FlowInterestChips: View {
     let interests: [InterestSignal]
 
     var body: some View {
-        // Simple wrapping via flexible stack approximation
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(rows, id: \.self) { row in
-                HStack(spacing: 8) {
-                    ForEach(row, id: \.self) { topic in
-                        Text(topic)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.purple.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.purple)
-                    }
-                }
+        FlowLayout(spacing: 8) {
+            ForEach(interests) { interest in
+                Text(interest.topic)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.purple.opacity(0.15), in: Capsule())
+                    .foregroundStyle(.purple)
             }
         }
-    }
-
-    private var rows: [[String]] {
-        var result: [[String]] = []
-        var current: [String] = []
-        var width = 0
-        for interest in interests {
-            let w = interest.topic.count + 4
-            if width + w > 48, !current.isEmpty {
-                result.append(current)
-                current = [interest.topic]
-                width = w
-            } else {
-                current.append(interest.topic)
-                width += w
-            }
-        }
-        if !current.isEmpty { result.append(current) }
-        return result
     }
 }
 

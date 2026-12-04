@@ -15,13 +15,15 @@ actor ActivityStore {
     private(set) var focusSessions: [FocusSession] = []
     private var dismissedInsightKeys: Set<String> = []
     private(set) var mutedTopics: Set<String> = []
+    private(set) var installationID: String = ""
 
     static var defaultDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Lumen", isDirectory: true)
     }
 
-    /// Files the store owns. Writes are coalesced per file.
+    /// Files the store owns. Writes are coalesced per file and backups only
+    /// copy this allowlist plus `store-meta.json`.
     private enum StoreFile: String, CaseIterable {
         case segments = "segments.json"
         case tags = "tags.json"
@@ -60,26 +62,41 @@ actor ActivityStore {
         var lastErrorAt: Date?
         var failedFileNames: [String]
         var lastSuccessfulFlushAt: Date?
+        var quarantineNotices: [String] = []
     }
 
-    /// The recorder touches the open segment every few seconds. Rewriting the whole
-    /// history on each touch is what makes long-lived installs crawl, so writes are
+    struct RetentionImpact: Sendable, Equatable {
+        var segmentsCount: Int
+        var contentCount: Int
+        var insightsCount: Int
+        var focusSessionsCount: Int
+        var warningsCount: Int
+
+        var totalAffected: Int {
+            segmentsCount + contentCount + insightsCount + focusSessionsCount + warningsCount
+        }
+    }
+
+    /// The recorder touches the open segment periodically. Rewriting the whole
+    /// history on each touch makes long-lived installs crawl, so writes are
     /// batched and flushed on a short delay instead.
     private static let flushDelay: Duration = .seconds(3)
 
-    private let directory: URL
+    nonisolated let directory: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var loaded = false
     private var dirtyFiles: Set<StoreFile> = []
     private var failedFiles: Set<StoreFile> = []
-    private var flushTask: Task<Void, Never>?
+    private var healthyFlushTask: Task<Void, Never>?
+    private var retryFlushTask: Task<Void, Never>?
     private var flushRetryCount = 0
     private(set) var persistenceHealth = PersistenceHealth(
         lastError: nil,
         lastErrorAt: nil,
         failedFileNames: [],
-        lastSuccessfulFlushAt: nil
+        lastSuccessfulFlushAt: nil,
+        quarantineNotices: []
     )
 
     /// Bump when the on-disk layout changes. A store written by a newer Lumen is
@@ -90,6 +107,7 @@ actor ActivityStore {
     private struct StoreMeta: Codable {
         var schemaVersion: Int
         var writtenAt: Date
+        var installationID: String?
     }
 
     init(directory: URL? = nil) {
@@ -99,7 +117,7 @@ actor ActivityStore {
             self.directory = Self.defaultDirectory
         }
         encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -125,23 +143,44 @@ actor ActivityStore {
         segmentRevisions = [:]
         for segment in segments { segmentRevisions[segment.id] = 1 }
 
-        // A tracker segment cannot legitimately span a full day: idle detection and
-        // app transitions would have split it. Remove legacy crash-inflated rows.
-        let originalSegmentCount = segments.count
-        segments.removeAll { segment in
-            guard let endAt = segment.endAt else { return false }
-            return endAt.timeIntervalSince(segment.startAt) > 24 * 60 * 60
+        var mutatedSegments = false
+        // Preserve valid multi-day idle history instead of deleting closed rows >24h.
+        // Only repair impossible inverted timestamps and close crash-orphaned open rows.
+        for index in segments.indices {
+            if let endAt = segments[index].endAt {
+                if endAt < segments[index].startAt {
+                    segments[index].endAt = segments[index].startAt
+                    mutatedSegments = true
+                }
+            } else {
+                let observed = segments[index].lastObservedAt ?? segments[index].startAt
+                segments[index].endAt = max(segments[index].startAt, observed)
+                mutatedSegments = true
+            }
         }
-        var mutated = segments.count != originalSegmentCount
+        if mutatedSegments { persistSegments() }
 
-        // Close segments left open by a crash at their last observed tick,
-        // rather than incorrectly counting all downtime until this launch.
-        for index in segments.indices where segments[index].endAt == nil {
-            segments[index].endAt = segments[index].lastObservedAt ?? segments[index].startAt
-            mutated = true
+        // Recover legacy duplicate active focus sessions: keep only the newest active row.
+        let activeIndices = focusSessions.indices.filter { focusSessions[$0].status == .active }
+        if activeIndices.count > 1 {
+            let sorted = activeIndices.sorted { focusSessions[$0].startAt < focusSessions[$1].startAt }
+            let newestIndex = sorted.last!
+            let newestStart = focusSessions[newestIndex].startAt
+            for index in sorted.dropLast() {
+                focusSessions[index].status = .endedEarly
+                let fallbackEnd = min(focusSessions[index].scheduledEndAt, newestStart)
+                focusSessions[index].endAt = max(focusSessions[index].startAt, fallbackEnd)
+            }
+            persistFocusSessions()
         }
-        if mutated { persistSegments() }
+
         loaded = true
+    }
+
+    /// Stable per-store identifier used to isolate each Mac's backup series.
+    func storeInstallationID() throws -> String {
+        try loadIfNeeded()
+        return installationID
     }
 
     /// Refuses to open a store written by a newer schema instead of misreading it.
@@ -151,18 +190,28 @@ actor ActivityStore {
         do {
             data = try Data(contentsOf: url)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            // Only a genuinely absent marker denotes a legacy store. Never
-            // overwrite unreadable or malformed metadata with our own version.
-            let meta = StoreMeta(schemaVersion: Self.schemaVersion, writtenAt: .now)
+            let newID = UUID().uuidString.lowercased()
+            let meta = StoreMeta(schemaVersion: Self.schemaVersion, writtenAt: .now, installationID: newID)
             try encoder.encode(meta).write(to: url, options: [.atomic])
+            installationID = newID
             return
         }
-        let meta = try decoder.decode(StoreMeta.self, from: data)
+        var meta = try decoder.decode(StoreMeta.self, from: data)
         guard meta.schemaVersion <= Self.schemaVersion else {
             throw StoreError.newerSchema(
                 onDisk: meta.schemaVersion,
                 supported: Self.schemaVersion
             )
+        }
+        if let existing = meta.installationID, !existing.isEmpty {
+            installationID = existing
+        } else {
+            let newID = UUID().uuidString.lowercased()
+            meta.installationID = newID
+            meta.writtenAt = .now
+            // Best-effort upgrade of legacy metadata without breaking read-only fixtures.
+            try? encoder.encode(meta).write(to: url, options: [.atomic])
+            installationID = newID
         }
     }
 
@@ -189,14 +238,23 @@ actor ActivityStore {
         return segments.last(where: { $0.endAt == nil })
     }
 
-    func segments(from start: Date, to end: Date) throws -> [ActivitySegment] {
+    /// Half-open interval `[start, end)`: a closed segment ending at exact
+    /// midnight (`endAt == start`) has zero overlap and is excluded.
+    func segments(from start: Date, to end: Date, now: Date = .now) throws -> [ActivitySegment] {
         try loadIfNeeded()
         return segments
-            .filter { segment in
-                let segEnd = segment.endAt ?? .now
-                return segment.startAt < end && segEnd >= start
-            }
+            .filter { Self.overlaps($0, start: start, end: end, now: now) }
             .sorted { $0.startAt < $1.startAt }
+    }
+
+    nonisolated static func overlaps(_ segment: ActivitySegment, start: Date, end: Date, now: Date = .now) -> Bool {
+        guard segment.startAt < end else { return false }
+        if let segEnd = segment.endAt {
+            return segEnd > start
+        }
+        // Open segment overlaps [start, end) when its active span reaches past `start`
+        // (or it just started at `start`).
+        return max(segment.startAt, now) > start || segment.startAt >= start
     }
 
     func insert(_ segment: ActivitySegment) throws {
@@ -257,9 +315,8 @@ actor ActivityStore {
         persistSegments()
     }
 
-    /// Heartbeat for an already-idle row. Deliberately does not bump the
-    /// revision: polling adds no classification evidence a pending write could
-    /// contradict.
+    /// Heartbeat for an already-idle or unchanged open row. Deliberately does not
+    /// bump the revision: polling adds no classification evidence.
     func updateObservation(id: UUID, at date: Date) throws {
         try loadIfNeeded()
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
@@ -338,15 +395,19 @@ actor ActivityStore {
     func closeSegment(id: UUID, at date: Date, minimumDuration: TimeInterval) throws {
         try loadIfNeeded()
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
-        segments[index].endAt = date
-        segments[index].lastObservedAt = date
+        let clampedEnd = max(segments[index].startAt, date)
+        segments[index].endAt = clampedEnd
+        segments[index].lastObservedAt = clampedEnd
         bumpRevision(id)
         if segments[index].duration < minimumDuration {
             let removedID = segments[index].id
             segments.remove(at: index)
             segmentRevisions[removedID] = nil
+            let beforeCount = contents.count
             contents.removeAll { $0.segmentID == removedID }
-            persistContents()
+            if contents.count != beforeCount {
+                persistContents()
+            }
         }
         persistSegments()
     }
@@ -358,7 +419,6 @@ actor ActivityStore {
         try loadIfNeeded()
         var changed = false
         var removedIDs: Set<UUID> = []
-        // Walk backwards so removals are safe regardless of chronological order.
         for index in segments.indices.reversed() {
             guard let endAt = segments[index].endAt,
                   !segments[index].isIdle, endAt > idleStart else { continue }
@@ -367,7 +427,6 @@ actor ActivityStore {
                 segments[index].lastObservedAt = min(segments[index].lastObservedAt ?? idleStart, idleStart)
                 bumpRevision(segments[index].id)
             } else {
-                // This whole row lies inside the inactivity window.
                 let removedID = segments[index].id
                 segments.remove(at: index)
                 segmentRevisions[removedID] = nil
@@ -376,19 +435,24 @@ actor ActivityStore {
             changed = true
         }
         if !removedIDs.isEmpty {
+            let before = contents.count
             contents.removeAll { removedIDs.contains($0.segmentID) }
-            persistContents()
+            if contents.count != before {
+                persistContents()
+            }
         }
         if changed { persistSegments() }
     }
 
     func deleteSegment(id: UUID) throws {
         try loadIfNeeded()
+        let segBefore = segments.count
         segments.removeAll { $0.id == id }
         segmentRevisions[id] = nil
+        if segments.count != segBefore { persistSegments() }
+        let contentBefore = contents.count
         contents.removeAll { $0.segmentID == id }
-        persistSegments()
-        persistContents()
+        if contents.count != contentBefore { persistContents() }
     }
 
     /// Closes whatever segment is still open. Safe to call off the main actor,
@@ -401,34 +465,26 @@ actor ActivityStore {
 
     // MARK: - Analysis
 
-    /// Analyses one day inside the actor so the heavy filtering and merging stays
-    /// off the main thread, and only the finished result crosses back.
-    func analytics(for day: Date, calendar: Calendar = .current) throws -> DayAnalytics {
+    /// Analyses one day off the main thread using a consistent half-open day interval.
+    func analytics(for day: Date, calendar: Calendar = .current, now: Date = .now) throws -> DayAnalytics {
         try loadIfNeeded()
         let (start, end) = AnalyticsService.dayInterval(for: day, calendar: calendar)
         let daySegments = segments
-            .filter { segment in
-                let segEnd = segment.endAt ?? .now
-                return segment.startAt < end && segEnd >= start
-            }
+            .filter { Self.overlaps($0, start: start, end: end, now: now) }
             .sorted { $0.startAt < $1.startAt }
         let daySessions = focusSessions.filter { session in
-            let sessionEnd = min(session.endAt ?? .now, session.scheduledEndAt)
-            return session.startAt < end && sessionEnd >= start
+            let sessionEnd = min(session.endAt ?? now, session.scheduledEndAt)
+            return session.startAt < end && sessionEnd > start
         }
         return AnalyticsService.analyze(
             segments: daySegments,
             focusSessions: daySessions,
             dayStart: start,
-            dayEnd: end
+            dayEnd: end,
+            now: now
         )
     }
 
-    /// Everything the behaviour engine needs, computed in one pass on this actor.
-    ///
-    /// Previously the engine pulled the whole history to the main actor and ran the
-    /// weekly analyser, project scorer, and topic extraction there — several times a
-    /// minute, which showed up as UI stutter once a few weeks of data accumulated.
     struct BehaviourInputs: Sendable {
         var todayAnalytics: DayAnalytics
         var interests: [InterestSignal]
@@ -445,14 +501,59 @@ actor ActivityStore {
         var recentWarnings: [BehaviourWarning]
     }
 
-    func behaviourInputs(now: Date = .now, calendar: Calendar = .current) throws -> BehaviourInputs {
+    /// Lightweight immutable copy taken on the store actor so heavy analysis
+    /// runs outside the actor without blocking recorder writes.
+    struct BehaviourSourceSnapshot: Sendable {
+        var segments: [ActivitySegment]
+        var focusSessions: [FocusSession]
+        var insightRecords: [InsightRecord]
+        var goals: [CreationGoal]
+        var projects: [ProjectDefinition]
+        var recentWarnings: [BehaviourWarning]
+    }
+
+    func behaviourSourceSnapshot() throws -> BehaviourSourceSnapshot {
         try loadIfNeeded()
+        return BehaviourSourceSnapshot(
+            segments: segments,
+            focusSessions: focusSessions,
+            insightRecords: insightRecords,
+            goals: goals.sorted { $0.createdAt < $1.createdAt },
+            projects: projects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+            recentWarnings: Array(warnings.sorted { $0.createdAt > $1.createdAt }.prefix(20))
+        )
+    }
 
-        let todayAnalytics = try analytics(for: now, calendar: calendar)
-        let todaySegments = todayAnalytics.segments
+    /// Snapshots raw state inside the store actor, then performs all weekly,
+    /// project, interest, and streak computations off the actor.
+    nonisolated func behaviourInputs(now: Date = .now, calendar: Calendar = .current) async throws -> BehaviourInputs {
+        let source = try await behaviourSourceSnapshot()
+        return await Task.detached(priority: .utility) {
+            Self.computeBehaviourInputs(from: source, now: now, calendar: calendar)
+        }.value
+    }
 
-        // Minutes must be clipped to the day like every other headline metric:
-        // a session crossing midnight contributes only its portion of this day.
+    private nonisolated static func computeBehaviourInputs(
+        from source: BehaviourSourceSnapshot,
+        now: Date,
+        calendar: Calendar
+    ) -> BehaviourInputs {
+        let (dayStart, dayEnd) = AnalyticsService.dayInterval(for: now, calendar: calendar)
+        let todaySegments = source.segments
+            .filter { overlaps($0, start: dayStart, end: dayEnd, now: now) }
+            .sorted { $0.startAt < $1.startAt }
+        let todaySessions = source.focusSessions.filter { session in
+            let sessionEnd = min(session.endAt ?? now, session.scheduledEndAt)
+            return session.startAt < dayEnd && sessionEnd > dayStart
+        }
+        let todayAnalytics = AnalyticsService.analyze(
+            segments: todaySegments,
+            focusSessions: todaySessions,
+            dayStart: dayStart,
+            dayEnd: dayEnd,
+            now: now
+        )
+
         func minutes(where predicate: (ActivitySegment) -> Bool) -> Double {
             todaySegments
                 .filter(predicate)
@@ -460,34 +561,45 @@ actor ActivityStore {
                     $0 + AnalyticsService.clippedDuration(
                         $1,
                         dayStart: todayAnalytics.dayStart,
-                        dayEnd: todayAnalytics.dayEnd
+                        dayEnd: todayAnalytics.dayEnd,
+                        now: now
                     )
                 } / 60.0
         }
 
-        let weekAgo = calendar.date(byAdding: .day, value: -7, to: now) ?? now
-        let weekSegments = segments.filter { $0.startAt >= weekAgo }
+        let weekStart = calendar.date(byAdding: .day, value: -6, to: dayStart) ?? dayStart.addingTimeInterval(-6 * 86400)
+        let weekSegments = source.segments.filter { overlaps($0, start: weekStart, end: dayEnd, now: now) }
         let interests = InterestDetector.detect(segments: weekSegments)
 
-        let insights = insightRecords
         let insightCutoff = calendar.date(byAdding: .day, value: -30, to: now) ?? .distantPast
-        let openActions = insights.filter {
+        let openActions = source.insightRecords.filter {
             $0.kind == .actionItem && !$0.isCompleted && $0.createdAt >= insightCutoff
         }
-        let openIdeas = insights.filter {
+        let openIdeas = source.insightRecords.filter {
             $0.kind == .idea && !$0.isCompleted && $0.createdAt >= insightCutoff
         }
 
+        let deepWorkByDay = AnalyticsService.deepWorkSecondsByDay(
+            segments: source.segments,
+            focusSessions: source.focusSessions,
+            calendar: calendar,
+            now: now
+        )
+
         let weekly = WeeklyPatternAnalyzer.analyze(
-            segments: segments,
+            segments: weekSegments,
+            focusSessions: source.focusSessions,
             endingOn: now,
-            interests: interests
+            interests: interests,
+            calendar: calendar,
+            now: now
         )
         let projectScores = ProjectScorer.score(
-            projects: projects,
-            segments: segments,
-            insights: insights,
-            now: now
+            projects: source.projects,
+            segments: weekSegments,
+            insights: source.insightRecords,
+            now: now,
+            calendar: calendar
         )
         let recommendations = NextBuildEngine.recommend(
             projectScores: projectScores,
@@ -503,18 +615,14 @@ actor ActivityStore {
             weekly: weekly,
             projectScores: projectScores,
             recommendations: recommendations,
-            deepWorkByDay: AnalyticsService.deepWorkSecondsByDay(
-                segments: segments,
-                focusSessions: focusSessions,
-                calendar: calendar
-            ),
+            deepWorkByDay: deepWorkByDay,
             todayCreationMinutes: minutes { $0.sessionKind == .creation || $0.sessionKind == .deepWork },
             todayLearningMinutes: minutes { $0.sessionKind == .learning || $0.sessionKind == .research },
             todayDistractionMinutes: minutes { $0.sessionKind == .distraction },
             openSegment: todaySegments.last(where: { $0.endAt == nil }),
-            goals: goals.sorted { $0.createdAt < $1.createdAt },
-            projects: projects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
-            recentWarnings: Array(warnings.sorted { $0.createdAt > $1.createdAt }.prefix(20))
+            goals: source.goals,
+            projects: source.projects,
+            recentWarnings: source.recentWarnings
         )
     }
 
@@ -529,19 +637,46 @@ actor ActivityStore {
 
     // MARK: - Retention
 
+    /// Counts records that a retention window would remove, so the UI can ask
+    /// for confirmation before deleting historical data.
+    func retentionImpact(olderThan days: Int, calendar: Calendar = .current, now: Date = .now) throws -> RetentionImpact {
+        try loadIfNeeded()
+        guard days > 0 else {
+            return RetentionImpact(segmentsCount: 0, contentCount: 0, insightsCount: 0, focusSessionsCount: 0, warningsCount: 0)
+        }
+        let cutoff = calendar.date(byAdding: .day, value: -days, to: calendar.startOfDay(for: now)) ?? Date.distantPast
+        let doomedSegments = segments.filter { ($0.endAt ?? now) < cutoff }
+        let doomedSegIDs = Set(doomedSegments.map(\.id))
+        let liveIDs = Set(segments.map(\.id)).subtracting(doomedSegIDs)
+        let doomedContentCount = contents.filter { !liveIDs.contains($0.segmentID) }.count
+        let doomedInsightsCount = insightRecords.filter { $0.dayStart < cutoff && !$0.isPinned }.count
+        let doomedSessionsCount = focusSessions.filter { session in
+            guard session.status != .active else { return false }
+            return (session.endAt ?? session.scheduledEndAt) < cutoff
+        }.count
+        let doomedWarningsCount = warnings.filter { $0.createdAt < cutoff }.count
+        return RetentionImpact(
+            segmentsCount: doomedSegments.count,
+            contentCount: doomedContentCount,
+            insightsCount: doomedInsightsCount,
+            focusSessionsCount: doomedSessionsCount,
+            warningsCount: doomedWarningsCount
+        )
+    }
+
     /// Deletes raw activity older than `days`. Saved reports are always kept so
     /// history stays readable after the raw segments are gone. Content,
-    /// unpinned insights, finished focus sessions, and warnings for the removed
-    /// window are cleaned up too — including orphans left by earlier deletes,
-    /// even when no raw segment currently qualifies. Returns segments removed.
+    /// unpinned insights, finished focus sessions, warnings, and old dismissed
+    /// insight keys for the removed window are cleaned up too — including orphans
+    /// left by earlier deletes, even when no raw segment currently qualifies.
     @discardableResult
-    func pruneSegments(olderThan days: Int, calendar: Calendar = .current) throws -> Int {
+    func pruneSegments(olderThan days: Int, calendar: Calendar = .current, now: Date = .now) throws -> Int {
         try loadIfNeeded()
         guard days > 0 else { return 0 }
-        let cutoff = calendar.date(byAdding: .day, value: -days, to: calendar.startOfDay(for: .now))
+        let cutoff = calendar.date(byAdding: .day, value: -days, to: calendar.startOfDay(for: now))
             ?? Date.distantPast
 
-        let doomed = segments.filter { ($0.endAt ?? .now) < cutoff }
+        let doomed = segments.filter { ($0.endAt ?? now) < cutoff }
         if !doomed.isEmpty {
             let doomedIDs = Set(doomed.map(\.id))
             segments.removeAll { doomedIDs.contains($0.id) }
@@ -549,7 +684,6 @@ actor ActivityStore {
             persistSegments()
         }
 
-        // Content for removed segments, plus orphans from earlier deletes.
         let liveIDs = Set(segments.map(\.id))
         let doomedContentIDs = Set(
             contents.filter { !liveIDs.contains($0.segmentID) }.map(\.id)
@@ -566,7 +700,6 @@ actor ActivityStore {
             persistInsights()
         }
 
-        // Finished focus sessions and stale warnings carry no saved-report value.
         let doomedSessions = focusSessions.filter { session in
             guard session.status != .active else { return false }
             return (session.endAt ?? session.scheduledEndAt) < cutoff
@@ -582,6 +715,17 @@ actor ActivityStore {
             let doomedWarningIDs = Set(doomedWarnings.map(\.id))
             warnings.removeAll { doomedWarningIDs.contains($0.id) }
             persistWarnings()
+        }
+
+        let cutoffEpoch = Int(cutoff.timeIntervalSince1970)
+        let beforeDismissed = dismissedInsightKeys.count
+        dismissedInsightKeys = dismissedInsightKeys.filter { key in
+            let parts = key.split(separator: "|")
+            guard parts.count >= 3, let epoch = Int(parts[1]) else { return true }
+            return epoch >= cutoffEpoch
+        }
+        if dismissedInsightKeys.count != beforeDismissed {
+            persistDismissedInsightKeys()
         }
 
         return doomed.count
@@ -654,15 +798,19 @@ actor ActivityStore {
         try loadIfNeeded()
         guard let tag = tags.first(where: { $0.id == id }) else { return }
         tags.removeAll { $0.id == id }
+        var segmentsMutated = false
         for index in segments.indices {
             let before = segments[index].tags
             segments[index].tags.removeAll {
                 $0.caseInsensitiveCompare(tag.name) == .orderedSame
             }
-            if segments[index].tags != before { bumpRevision(segments[index].id) }
+            if segments[index].tags != before {
+                bumpRevision(segments[index].id)
+                segmentsMutated = true
+            }
         }
         persistTags()
-        persistSegments()
+        if segmentsMutated { persistSegments() }
     }
 
     // MARK: - Snapshots
@@ -720,7 +868,6 @@ actor ActivityStore {
 
     func upsertContent(_ artifact: ContentArtifact) throws {
         try loadIfNeeded()
-        // Keep one primary artifact per segment+kind.
         if let index = contents.firstIndex(where: { $0.segmentID == artifact.segmentID && $0.kind == artifact.kind }) {
             contents[index] = artifact
         } else if let index = contents.firstIndex(where: { $0.id == artifact.id }) {
@@ -728,9 +875,26 @@ actor ActivityStore {
         } else {
             contents.append(artifact)
         }
-        // Bound growth
+        // Bound growth by eviction of oldest artifacts, keeping segment status in sync.
         if contents.count > 5000 {
-            contents = Array(contents.suffix(4000))
+            let sorted = contents.sorted { $0.fetchedAt > $1.fetchedAt }
+            let kept = Array(sorted.prefix(4000))
+            let evictedSegmentIDs = Set(sorted.dropFirst(4000).map(\.segmentID))
+            let remainingSegmentIDs = Set(kept.map(\.segmentID))
+            let orphanedSegmentIDs = evictedSegmentIDs.subtracting(remainingSegmentIDs)
+            contents = kept
+            if !orphanedSegmentIDs.isEmpty {
+                var segmentsMutated = false
+                for index in segments.indices where orphanedSegmentIDs.contains(segments[index].id) {
+                    if segments[index].contentStatus == .ready {
+                        segments[index].contentStatus = .none
+                        segments[index].contentSummary = nil
+                        bumpRevision(segments[index].id)
+                        segmentsMutated = true
+                    }
+                }
+                if segmentsMutated { persistSegments() }
+            }
         }
         persistContents()
     }
@@ -757,7 +921,6 @@ actor ActivityStore {
 
     func replaceGeneratedInsights(dayStart: Date, with insights: [InsightRecord]) throws {
         try loadIfNeeded()
-        // Keep pinned or completed user-managed items for the day.
         let kept = insightRecords.filter { record in
             if !Calendar.current.isDate(record.dayStart, inSameDayAs: dayStart) { return true }
             return record.isPinned || record.isCompleted
@@ -799,8 +962,6 @@ actor ActivityStore {
         persistInsights()
     }
 
-    /// A separate, persistent mute: silenced topics never regenerate on any day,
-    /// unlike the day-scoped dismissal a plain delete performs.
     func muteTopic(_ topic: String) throws {
         try loadIfNeeded()
         let cleaned = topic.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -818,7 +979,6 @@ actor ActivityStore {
         persistMutedTopics()
     }
 
-    /// Undo path for every persistent mute at once.
     func unmuteAllTopics() throws {
         try loadIfNeeded()
         guard !mutedTopics.isEmpty else { return }
@@ -853,10 +1013,12 @@ actor ActivityStore {
 
     func upsertGoal(_ goal: CreationGoal) throws {
         try loadIfNeeded()
-        if let index = goals.firstIndex(where: { $0.id == goal.id }) {
-            goals[index] = goal
+        var validated = goal
+        validated.targetValue = goal.metric.clamped(goal.targetValue)
+        if let index = goals.firstIndex(where: { $0.id == validated.id }) {
+            goals[index] = validated
         } else {
-            goals.append(goal)
+            goals.append(validated)
         }
         persistGoals()
     }
@@ -902,6 +1064,21 @@ actor ActivityStore {
         return focusSessions.first { $0.status == .active }
     }
 
+    /// Atomically starts `session` only if no other focus session is currently active.
+    /// Returns the newly inserted session, or `nil` if one is already active.
+    func startFocusSessionIfNoneActive(_ session: FocusSession) throws -> FocusSession? {
+        try loadIfNeeded()
+        guard !focusSessions.contains(where: { $0.status == .active }) else {
+            return nil
+        }
+        var active = session
+        active.status = .active
+        focusSessions.append(active)
+        trimFocusSessionsIfNeeded()
+        persistFocusSessions()
+        return active
+    }
+
     func upsertFocusSession(_ session: FocusSession) throws {
         try loadIfNeeded()
         if let index = focusSessions.firstIndex(where: { $0.id == session.id }) {
@@ -909,10 +1086,19 @@ actor ActivityStore {
         } else {
             focusSessions.append(session)
         }
-        if focusSessions.count > 1000 {
-            focusSessions = Array(focusSessions.sorted { $0.startAt > $1.startAt }.prefix(800))
-        }
+        trimFocusSessionsIfNeeded()
         persistFocusSessions()
+    }
+
+    private func trimFocusSessionsIfNeeded() {
+        if focusSessions.count > 1000 {
+            let active = focusSessions.filter { $0.status == .active }
+            let finished = focusSessions
+                .filter { $0.status != .active }
+                .sorted { $0.startAt > $1.startAt }
+                .prefix(max(0, 800 - active.count))
+            focusSessions = active + finished
+        }
     }
 
     // MARK: - Warnings
@@ -936,8 +1122,6 @@ actor ActivityStore {
     }
 
     private func insightKey(_ insight: InsightRecord) -> String {
-        // Day-scoped: deleting "Learning summary" from one day must not suppress
-        // the same-titled summary generated for later days.
         let day = Calendar.current.startOfDay(for: insight.dayStart).timeIntervalSince1970
         return "\(insight.kind.rawValue)|\(Int(day))|\(insight.title.lowercased())"
     }
@@ -952,17 +1136,35 @@ actor ActivityStore {
         }
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence & Backup Snapshots
 
-    /// Flush and copy in one actor turn, with no suspension between files.
-    /// Compression happens later, so tracking can continue against the live store.
+    /// Flush and copy ONLY store-owned files in one actor turn, with no suspension
+    /// between files. Extraneous files, `.corrupt-*` quarantine copies, or
+    /// subdirectories in Application Support are never leaked into backups and can
+    /// never cause a self-generated backup to fail restore validation.
     func copyBackupSnapshot(to destination: URL) throws {
         try loadIfNeeded()
         try flush()
-        try FileManager.default.copyItem(at: directory, to: destination)
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        let allowlist = StoreFile.allCases.map(\.rawValue) + [Self.metaFileName]
+        for filename in allowlist {
+            let source = directory.appendingPathComponent(filename)
+            guard fm.fileExists(atPath: source.path) else { continue }
+            let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            try fm.copyItem(at: source, to: destination.appendingPathComponent(filename))
+        }
+
         let segmentFile = destination.appendingPathComponent(StoreFile.segments.rawValue)
-        if !FileManager.default.fileExists(atPath: segmentFile.path) {
+        if !fm.fileExists(atPath: segmentFile.path) {
             try encoder.encode(segments).write(to: segmentFile, options: [.atomic])
+        }
+        let metaFile = destination.appendingPathComponent(Self.metaFileName)
+        if !fm.fileExists(atPath: metaFile.path) {
+            let meta = StoreMeta(schemaVersion: Self.schemaVersion, writtenAt: .now, installationID: installationID)
+            try encoder.encode(meta).write(to: metaFile, options: [.atomic])
         }
     }
 
@@ -1024,20 +1226,46 @@ actor ActivityStore {
 
     private func markDirty(_ file: StoreFile) {
         dirtyFiles.insert(file)
-        scheduleFlush(delay: Self.flushDelay)
+        if failedFiles.contains(file) {
+            scheduleRetryFlush(delay: retryBackoffDelay())
+        } else {
+            // Healthy files flush on the short 3s delay without stalling behind
+            // an unrelated failing file's retry backoff.
+            scheduleHealthyFlush(delay: Self.flushDelay)
+        }
     }
 
-    private func scheduleFlush(delay: Duration) {
-        guard flushTask == nil else { return }
-        flushTask = Task { [weak self] in
+    private func retryBackoffDelay() -> Duration {
+        let seconds = min(
+            60.0,
+            Double(Self.flushDelay.components.seconds) * pow(2.0, Double(max(1, flushRetryCount)))
+        )
+        return .seconds(max(1, seconds))
+    }
+
+    private func scheduleHealthyFlush(delay: Duration) {
+        guard healthyFlushTask == nil else { return }
+        healthyFlushTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: delay)
             } catch {
                 return
             }
-            // A cancelled sleeper must not clear a newer retry's task handle.
             guard !Task.isCancelled else { return }
-            try? await self?.performFlush()
+            try? await self?.performFlush(onlyHealthy: true)
+        }
+    }
+
+    private func scheduleRetryFlush(delay: Duration) {
+        guard retryFlushTask == nil else { return }
+        retryFlushTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            try? await self?.performFlush(onlyHealthy: false)
         }
     }
 
@@ -1045,57 +1273,71 @@ actor ActivityStore {
     /// callers can tell the user their data is not saved yet. Failed files stay
     /// dirty and keep retrying on the normal schedule.
     func flush() throws {
-        flushTask?.cancel()
-        flushTask = nil
-        try performFlush()
+        healthyFlushTask?.cancel()
+        healthyFlushTask = nil
+        retryFlushTask?.cancel()
+        retryFlushTask = nil
+        try performFlush(onlyHealthy: false)
     }
 
-    /// Both explicit and scheduled flushes share retry and health bookkeeping.
-    private func performFlush() throws {
-        flushTask = nil
-        let pending = dirtyFiles
-        dirtyFiles.removeAll()
-        var failed: Set<StoreFile> = []
+    private func performFlush(onlyHealthy: Bool) throws {
+        if onlyHealthy {
+            healthyFlushTask = nil
+        } else {
+            healthyFlushTask = nil
+            retryFlushTask = nil
+        }
+        let candidates = onlyHealthy
+            ? dirtyFiles.subtracting(failedFiles)
+            : dirtyFiles
+        dirtyFiles.subtract(candidates)
+
+        var newlyFailed: Set<StoreFile> = []
         var lastError: Error?
-        for file in pending {
+        var wroteAny = false
+
+        for file in candidates {
             do {
                 try write(file)
                 failedFiles.remove(file)
+                wroteAny = true
             } catch {
-                failed.insert(file)
-                recordPersistenceError("Saving \(file.rawValue) failed: \(error.localizedDescription)", file: file)
+                newlyFailed.insert(file)
+                recordWriteFailure("Saving \(file.rawValue) failed: \(error.localizedDescription)", file: file)
                 lastError = error
             }
         }
+
         persistenceHealth.failedFileNames = failedFiles.map(\.rawValue).sorted()
         if failedFiles.isEmpty {
             persistenceHealth.lastError = nil
             persistenceHealth.lastErrorAt = nil
-        }
-        if failed.isEmpty {
             flushRetryCount = 0
-            if !pending.isEmpty {
-                persistenceHealth.lastSuccessfulFlushAt = .now
-            }
-        } else {
-            // Retry with a bounded backoff instead of waiting for the next
-            // mutation — a failing disk must not silently hold writes forever.
-            dirtyFiles.formUnion(failed)
+        }
+        if wroteAny && newlyFailed.isEmpty {
+            persistenceHealth.lastSuccessfulFlushAt = .now
+        }
+        if !newlyFailed.isEmpty {
+            dirtyFiles.formUnion(newlyFailed)
             flushRetryCount = min(flushRetryCount + 1, 5)
-            let seconds = min(
-                60.0,
-                Double(Self.flushDelay.components.seconds) * pow(2.0, Double(flushRetryCount))
-            )
-            scheduleFlush(delay: .seconds(max(1, seconds)))
+            scheduleRetryFlush(delay: retryBackoffDelay())
         }
         if let lastError { throw lastError }
     }
 
-    private func recordPersistenceError(_ message: String, file: StoreFile) {
+    private func recordWriteFailure(_ message: String, file: StoreFile) {
         failedFiles.insert(file)
         persistenceHealth.lastError = message
         persistenceHealth.lastErrorAt = .now
         persistenceHealth.failedFileNames = failedFiles.map(\.rawValue).sorted()
+    }
+
+    /// Records a startup quarantine recovery notice without permanently poisoning
+    /// `failedFiles` once normal saving is healthy.
+    private func recordQuarantineNotice(_ message: String) {
+        persistenceHealth.quarantineNotices.append(message)
+        persistenceHealth.lastError = message
+        persistenceHealth.lastErrorAt = .now
     }
 
     private func write(_ file: StoreFile) throws {
@@ -1132,9 +1374,7 @@ actor ActivityStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         } catch {
-            // An I/O failure says nothing about whether the data is corrupt.
-            // Refuse to load rather than rename it and start empty history.
-            recordPersistenceError("Reading \(file.rawValue) failed: \(error.localizedDescription)", file: file)
+            recordWriteFailure("Reading \(file.rawValue) failed: \(error.localizedDescription)", file: file)
             throw error
         }
         do {
@@ -1146,14 +1386,11 @@ actor ActivityStore {
             do {
                 try FileManager.default.moveItem(at: url, to: backup)
             } catch {
-                // Without a preserved copy, accepting mutations would risk
-                // overwriting the only recoverable version on the next flush.
-                recordPersistenceError("Preserving \(file.rawValue) failed: \(error.localizedDescription)", file: file)
+                recordWriteFailure("Preserving \(file.rawValue) failed: \(error.localizedDescription)", file: file)
                 throw error
             }
-            recordPersistenceError(
-                "\(file.rawValue) could not be decoded (\(error.localizedDescription)); kept a copy as \(backup.lastPathComponent).",
-                file: file
+            recordQuarantineNotice(
+                "\(file.rawValue) could not be decoded (\(error.localizedDescription)); kept a copy as \(backup.lastPathComponent)."
             )
             return nil
         }

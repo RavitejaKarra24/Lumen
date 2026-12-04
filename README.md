@@ -98,7 +98,7 @@ That is everything. Lumen does not install background helpers, and it does not c
 ## Your privacy
 
 - Everything Lumen records — apps, window titles, websites, focus sessions, reports — is written to plain files in `~/Library/Application Support/Lumen` on your Mac. There is no account, no server, no analytics, and no telemetry.
-- **Content capture makes network requests.** Lumen's Intelligence feature re-fetches the web pages you visited (and YouTube caption tracks) so it can summarise what you were reading. Those requests go to the websites themselves. It is **on by default** — turn off **Auto-capture page content & transcripts** in **Settings → Intelligence** to stop automatic fetching. Everything else keeps working with it off.
+- **Content capture is opt-in (off by default).** When you enable **Auto-capture page content & transcripts** in **Settings → Intelligence** (or click **Fetch content** manually), Lumen fetches public web pages you visited (and YouTube caption tracks) to summarize what you were reading. Those requests go to the public websites themselves; local/intranet hosts, private IP ranges, redirects to private addresses, and URLs containing sensitive query tokens are skipped. Everything else works completely offline with it off.
 - Lumen does not take screenshots, record what you type, or read the contents of your documents.
 - **Settings → Data** can limit how long raw activity is kept. Generated reports are never deleted automatically.
 - Optional backups copy your recorded data into your Google Drive folder (or another folder you choose). Google Drive for desktop then uploads it to your account.
@@ -114,7 +114,7 @@ That's all. Lumen makes the first backup straight away and creates a **Lumen Bac
 
 - **How often:** once a week by default. You can change it to once a day.
 - **Only while online:** automatic backups wait for an internet connection and start as soon as one returns. Missed backups also run on the next launch or after wake. **Back Up Now** runs one immediately, even when offline; Drive uploads it once you reconnect.
-- **One file, always complete:** the folder holds a single **Lumen Backup.zip** with everything recorded since you started using Lumen. Each backup replaces it with a fresh complete copy, so the folder never fills up. The copy it replaces is kept as **Lumen Backup (previous).zip**, so a problem with your Mac's data can never overwrite your only good backup. A new copy replaces the old one only after it has been saved and verified. Timestamped backups from Lumen 0.6 are removed the first time this runs.
+- **One file per Mac, always complete:** inside **Lumen Backups**, each Mac writes to its own subfolder holding **Lumen Backup.zip** and **Lumen Backup (previous).zip**, so two Macs sharing Google Drive never overwrite each other. Each backup is validated against Lumen’s restore checker before publishing, and rotation rolls back safely if a move fails. Timestamped backups from Lumen 0.6 are cleaned up best-effort after publishing.
 - **Status:** Settings shows the last and next backup. Problems stay visible in Settings, the sidebar, and the menu bar until a later backup succeeds. If Google Drive stops responding, Lumen gives up after a few minutes instead of hanging, and tries again later.
 - **Upload progress:** Lumen saves the ZIP into your Drive folder, then Google Drive for desktop uploads it. Open Drive for desktop to see upload progress. Syncing must not be paused there.
 
@@ -140,7 +140,7 @@ To restore, unzip **Lumen Backup.zip** (or the previous copy), click **Restore�
 
 **Time stopped adding up.** Tracking is probably paused — the menu bar icon shows a pause symbol. Click it and choose **Resume Tracking**, or press ⌘⇧P.
 
-**Websites aren't showing up.** Lumen reads the address bar of Safari, Chrome, Brave, Edge, and Firefox. Browsers outside that list, and private windows, will show as app time without a site.
+**Websites aren't showing up.** Lumen reads the focused window’s address bar in Safari, Chrome, Brave, Edge, and Firefox/Zen. Browsers outside that list, ambiguous windows, and detected private/incognito windows are recorded as app time only. Note that private-window detection depends on browser Accessibility metadata and is best-effort; pause tracking (`⌘⇧P`) whenever you want strict exclusion.
 
 **I clicked "Move to Trash" by mistake.** Nothing is broken — download the zip again and start from step 2.
 

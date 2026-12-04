@@ -1,5 +1,89 @@
 import SwiftUI
 
+enum TimeFormat {
+    static func hm(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
+    }
+
+    static func hms(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return String(format: "%02d:%02d:%02d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    }
+
+    static func mediumDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    static func fullDate(_ date: Date) -> String {
+        date.formatted(date: .complete, time: .omitted)
+    }
+}
+
+struct LumenCardModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+            }
+    }
+}
+
+extension View {
+    func lumenCard() -> some View {
+        modifier(LumenCardModifier())
+    }
+}
+
+/// True SwiftUI wrapping flow layout (macOS 13+), replacing character-count estimates.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+    }
+}
+
 struct MetricCard: View {
     let title: String
     let value: String
@@ -31,14 +115,7 @@ struct MetricCard: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        }
+        .lumenCard()
     }
 }
 
@@ -90,6 +167,11 @@ struct DayPickerBar: View {
     @Binding var day: Date
     var onChange: (Date) -> Void
 
+    private var isAtOrAfterToday: Bool {
+        let cal = Calendar.current
+        return cal.startOfDay(for: day) >= cal.startOfDay(for: .now)
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             Button {
@@ -98,16 +180,19 @@ struct DayPickerBar: View {
                 Image(systemName: "chevron.left")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Previous day")
 
             DatePicker(
                 "",
                 selection: Binding(
                     get: { day },
                     set: { newValue in
-                        day = newValue
-                        onChange(newValue)
+                        let normalized = Self.clampedDay(newValue)
+                        day = normalized
+                        onChange(normalized)
                     }
                 ),
+                in: ...Date.now,
                 displayedComponents: .date
             )
             .datePickerStyle(.field)
@@ -119,24 +204,49 @@ struct DayPickerBar: View {
                 Image(systemName: "chevron.right")
             }
             .buttonStyle(.borderless)
-            .disabled(Calendar.current.isDateInToday(day))
+            .disabled(isAtOrAfterToday)
+            .accessibilityLabel("Next day")
 
             if !Calendar.current.isDateInToday(day) {
                 Button("Today") {
-                    day = .now
-                    onChange(.now)
+                    let today = Calendar.current.startOfDay(for: .now)
+                    day = today
+                    onChange(today)
                 }
                 .buttonStyle(.borderless)
             }
         }
     }
 
-    private func shift(_ days: Int) {
-        if let next = Calendar.current.date(byAdding: .day, value: days, to: day) {
-            if days > 0, next > Date.now { return }
-            day = next
-            onChange(next)
+    /// Calendar-day shift that never gets stuck on Yesterday because of the
+    /// stored time-of-day component.
+    static func shiftedDay(
+        from day: Date,
+        by delta: Int,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> Date? {
+        let base = calendar.startOfDay(for: day)
+        let today = calendar.startOfDay(for: now)
+        guard let next = calendar.date(byAdding: .day, value: delta, to: base) else {
+            return nil
         }
+        if delta > 0, next > today { return nil }
+        return next
+    }
+
+    static func clampedDay(
+        _ date: Date,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> Date {
+        min(calendar.startOfDay(for: date), calendar.startOfDay(for: now))
+    }
+
+    private func shift(_ days: Int) {
+        guard let next = Self.shiftedDay(from: day, by: days) else { return }
+        day = next
+        onChange(next)
     }
 }
 
@@ -220,6 +330,9 @@ struct FocusRing: View {
             }
         }
         .frame(width: 120, height: 120)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Focus score")
+        .accessibilityValue("\(Int(score.rounded())) out of 100")
     }
 }
 

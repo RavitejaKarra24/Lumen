@@ -24,6 +24,22 @@ enum BackupFrequency: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum BackupActivity: Equatable, Sendable {
+    case idle
+    case backingUp
+    case validatingFolder
+    case stagingRestore
+
+    var label: String {
+        switch self {
+        case .idle: ""
+        case .backingUp: "Backing up…"
+        case .validatingFolder: "Checking folder…"
+        case .stagingRestore: "Preparing restore…"
+        }
+    }
+}
+
 /// Reports whether the Mac has a usable network path. Backups land in a local
 /// Drive for desktop folder, but automatic runs wait for a connection so each
 /// copy can upload promptly instead of sitting stale offline.
@@ -43,13 +59,16 @@ final class NetworkStatusMonitor: @unchecked Sendable {
 @Observable
 final class BackupController {
     private(set) var folderURL: URL?
-    private(set) var isBusy = false
+    private(set) var activity: BackupActivity = .idle
     private(set) var lastBackupAt: Date?
     private(set) var lastError: String?
     private(set) var restorePending = false
     private(set) var driveAccounts: [GoogleDriveAccount] = []
+    private(set) var seriesFolderName: String?
     /// Assumed online until the monitor reports; tests set it directly.
     var isOnline = true
+
+    var isBusy: Bool { activity != .idle }
 
     var automaticEnabled: Bool {
         didSet { defaults.set(automaticEnabled, forKey: Keys.automatic) }
@@ -63,11 +82,29 @@ final class BackupController {
     var driveEmail: String? { folderURL.flatMap(GoogleDriveLocator.email(containing:)) }
 
     var nextBackupAt: Date? {
-        guard automaticEnabled, folderURL != nil, let lastBackupAt else { return nil }
+        Self.nextBackupDate(
+            automaticEnabled: automaticEnabled,
+            hasFolder: folderURL != nil,
+            lastBackup: lastBackupAt,
+            frequency: frequency,
+            calendar: calendar
+        )
+    }
+
+    /// Calendar-aware next backup date so DST transitions agree with `isDue`.
+    static func nextBackupDate(
+        automaticEnabled: Bool,
+        hasFolder: Bool,
+        lastBackup: Date?,
+        frequency: BackupFrequency,
+        calendar: Calendar = .current
+    ) -> Date? {
+        guard automaticEnabled, hasFolder, let lastBackup else { return nil }
         if frequency == .daily {
-            return calendar.startOfDay(for: lastBackupAt).addingTimeInterval(86400)
+            let start = calendar.startOfDay(for: lastBackup)
+            return calendar.date(byAdding: .day, value: 1, to: start)
         }
-        return lastBackupAt.addingTimeInterval(frequency.interval)
+        return lastBackup.addingTimeInterval(frequency.interval)
     }
 
     var isWaitingForNetwork: Bool {
@@ -90,28 +127,29 @@ final class BackupController {
     @ObservationIgnored private let store: ActivityStore
     @ObservationIgnored private let service: BackupService
     @ObservationIgnored private let gate: BlockingWorkGate
-    @ObservationIgnored private let calendar = Calendar.current
+    @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private let network = NetworkStatusMonitor()
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var lastAttemptAt: Date?
 
     init(
-        defaults: UserDefaults = .standard, store: ActivityStore = .shared, gate: BlockingWorkGate = .shared,
-        destinationTimeout: TimeInterval = 180
+        defaults: UserDefaults = .standard,
+        store: ActivityStore = .shared,
+        gate: BlockingWorkGate = .shared,
+        destinationTimeout: TimeInterval = 180,
+        calendar: Calendar = .current
     ) {
         self.defaults = defaults
         self.store = store
         self.gate = gate
+        self.calendar = calendar
         service = BackupService(gate: gate, destinationTimeout: destinationTimeout)
         automaticEnabled = defaults.bool(forKey: Keys.automatic)
-        // Hourly choices from Lumen 0.6 no longer exist and fall back to weekly.
         frequency = defaults.string(forKey: Keys.frequency).flatMap(BackupFrequency.init(rawValue:)) ?? .weekly
         lastBackupAt = defaults.object(forKey: Keys.lastSuccess) as? Date
         lastError = defaults.string(forKey: Keys.lastError)
         restorePending = FileManager.default.fileExists(
-            atPath: BackupRestore.pendingDirectory(for: ActivityStore.defaultDirectory).path)
-        // A plain path, never resolved at launch: touching a hung Drive mount
-        // here would block the main thread before the UI appears.
+            atPath: BackupRestore.pendingDirectory(for: store.directory).path)
         if let path = defaults.string(forKey: Keys.folderPath) {
             folderURL = URL(fileURLWithPath: path, isDirectory: true)
         }
@@ -131,6 +169,12 @@ final class BackupController {
         }
     }
 
+    func stop() {
+        timerTask?.cancel()
+        timerTask = nil
+        network.cancel()
+    }
+
     func refreshDriveAccounts() {
         driveAccounts = GoogleDriveLocator.accounts()
     }
@@ -141,7 +185,6 @@ final class BackupController {
         lastBackup: Date?, frequency: BackupFrequency, now: Date = .now, calendar: Calendar = .current
     ) -> Bool {
         guard let lastBackup else { return true }
-        // A clock moved backwards must not suspend backups until it catches up.
         if lastBackup > now { return true }
         if frequency == .daily { return !calendar.isDate(lastBackup, inSameDayAs: now) }
         return now.timeIntervalSince(lastBackup) >= frequency.interval
@@ -151,7 +194,6 @@ final class BackupController {
         let reconnected = online && !isOnline
         isOnline = online
         guard reconnected else { return }
-        // A failure while offline says nothing about the destination now.
         lastAttemptAt = nil
         await backUpIfDue()
     }
@@ -175,7 +217,7 @@ final class BackupController {
         let panel = NSOpenPanel()
         panel.title = "Choose Backup Folder"
         panel.message =
-            "Select a folder in Google Drive for desktop. Lumen creates a Lumen Backups subfolder; your live data stays local."
+            "Select a folder in Google Drive for desktop. Lumen creates a Lumen Backups subfolder for this Mac; your live data stays local."
         panel.prompt = "Use Backup Folder"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -195,23 +237,28 @@ final class BackupController {
         }
     }
 
-    /// Validation runs through the gate: it stats the folder, which can hang
-    /// inside a wedged cloud mount.
+    /// Validation runs through a destination-scoped gate so a hung Drive mount
+    /// never blocks selecting an unrelated local folder.
     func setFolder(_ url: URL, allowUnresponsive: Bool = false, validationTimeout: TimeInterval = 20) async throws {
         guard !isBusy, !restorePending else { throw BackupError.busy }
-        isBusy = true
-        defer { isBusy = false }
+        activity = .validatingFolder
+        defer { activity = .idle }
+        let liveDir = store.directory
+        let gateKey = BlockingWorkGate.key(for: url)
         do {
-            try await gate.run(timeout: validationTimeout) {
-                try BackupService.validateDestination(url, liveDirectory: ActivityStore.defaultDirectory)
+            try await gate.run(key: gateKey, timeout: validationTimeout) {
+                try BackupService.validateDestination(url, liveDirectory: liveDir)
             }
         } catch BackupError.destinationUnresponsive where allowUnresponsive {
             // Keep the choice; the first automatic attempt reports the outcome.
         }
+        let changedFolder = folderURL?.standardizedFileURL.path != url.standardizedFileURL.path
         folderURL = url
         defaults.set(url.path, forKey: Keys.folderPath)
-        lastBackupAt = nil
-        defaults.removeObject(forKey: Keys.lastSuccess)
+        if changedFolder {
+            lastBackupAt = nil
+            defaults.removeObject(forKey: Keys.lastSuccess)
+        }
         lastAttemptAt = nil
         clearError()
         automaticEnabled = true
@@ -219,11 +266,12 @@ final class BackupController {
 
     func backUpNow(now: Date = .now) async {
         guard !isBusy, !restorePending, let folderURL else { return }
-        isBusy = true
+        activity = .backingUp
         lastAttemptAt = now
-        defer { isBusy = false }
+        defer { activity = .idle }
         do {
-            _ = try await service.createBackup(store: store, destination: folderURL)
+            let published = try await service.createBackup(store: store, destination: folderURL)
+            seriesFolderName = published.deletingLastPathComponent().lastPathComponent
             lastBackupAt = now
             defaults.set(now, forKey: Keys.lastSuccess)
             clearError()
@@ -234,7 +282,21 @@ final class BackupController {
 
     func revealFolder() {
         guard let folderURL else { return }
-        NSWorkspace.shared.open(folderURL.appendingPathComponent(BackupService.folderName))
+        let fm = FileManager.default
+        let resolvedRoot = GoogleDriveLocator.resolveDriveDestination(folderURL)
+        let backupsRoot = resolvedRoot.appendingPathComponent(BackupService.folderName, isDirectory: true)
+        if let seriesFolderName {
+            let series = backupsRoot.appendingPathComponent(seriesFolderName, isDirectory: true)
+            if fm.fileExists(atPath: series.path) {
+                NSWorkspace.shared.open(series)
+                return
+            }
+        }
+        if fm.fileExists(atPath: backupsRoot.path) {
+            NSWorkspace.shared.open(backupsRoot)
+        } else {
+            NSWorkspace.shared.open(resolvedRoot)
+        }
     }
 
     func chooseRestore() {
@@ -254,18 +316,30 @@ final class BackupController {
         alert.addButton(withTitle: "Prepare Restore")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        isBusy = true
+        activity = .stagingRestore
+        let liveDir = store.directory
         Task {
-            defer { isBusy = false }
+            defer { activity = .idle }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try BackupRestore.stage(from: source)
+                    try BackupRestore.stage(from: source, live: liveDir)
                 }.value
                 restorePending = true
                 clearError()
             } catch {
                 recordError(error.localizedDescription)
             }
+        }
+    }
+
+    func cancelPendingRestore() {
+        guard !isBusy, restorePending else { return }
+        do {
+            try BackupRestore.cancelPending(live: store.directory)
+            restorePending = false
+            clearError()
+        } catch {
+            recordError(error.localizedDescription)
         }
     }
 

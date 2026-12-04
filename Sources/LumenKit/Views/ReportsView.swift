@@ -26,7 +26,6 @@ struct ReportsView: View {
                 Spacer()
                 DayPickerBar(day: $appState.selectedDay) { day in
                     appState.selectDay(day)
-                    loadPreview()
                 }
                 Button("Generate") {
                     generateReport()
@@ -111,6 +110,13 @@ struct ReportsView: View {
         .onChange(of: appState.isRefreshing) { _, _ in
             refreshIfLive()
         }
+        .onChange(of: appState.snapshots) { _, _ in
+            // Reflect reports generated via ⌘⇧R or the Menu Bar immediately.
+            if let snapshot = savedSnapshot {
+                previewMarkdown = snapshot.markdown
+                previewSource = .savedSnapshot
+            }
+        }
     }
 
     private var savedSnapshot: DailySnapshot? {
@@ -154,7 +160,10 @@ struct ReportsView: View {
         previewSource = .live
         if let analytics = appState.analytics,
            Calendar.current.isDate(analytics.dayStart, inSameDayAs: appState.selectedDay) {
-            previewMarkdown = ReportGenerator.markdown(for: analytics)
+            let behaviourSnapshot = Calendar.current.isDateInToday(analytics.dayStart)
+                ? appState.behaviour.snapshot
+                : nil
+            previewMarkdown = ReportGenerator.markdown(for: analytics, behaviour: behaviourSnapshot)
         } else if appState.isRefreshing {
             previewMarkdown = "_Loading this day’s activity…_"
             previewSource = .placeholder
@@ -172,9 +181,7 @@ struct ReportsView: View {
     }
 
     private func dayLabel(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        return f.string(from: date)
+        TimeFormat.mediumDate(date)
     }
 }
 

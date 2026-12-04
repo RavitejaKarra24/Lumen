@@ -4,6 +4,9 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
+    @State private var pendingRetentionDays: Int?
+    @State private var pendingRetentionImpact: ActivityStore.RetentionImpact?
+    @State private var showRetentionConfirmation = false
 
     var body: some View {
         @Bindable var appState = appState
@@ -122,7 +125,7 @@ struct SettingsView: View {
                     .frame(maxWidth: 260)
                 }
 
-                Text("When enabled, Lumen makes network requests to the sites you visit (and YouTube) to fetch page text and captions for longer browser sessions. Only titles, URLs, and the fetched text are stored, and everything stays on this Mac. With it off, the Intelligence page runs local analysis only until you choose Fetch content there.")
+                Text("Off by default. When enabled, Lumen makes network requests to public websites you visit (and YouTube) to fetch page text and captions for longer browser sessions; local/intranet hosts and URLs with sensitive query tokens are skipped. With it off, Intelligence runs local analysis only unless you choose Fetch content there.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -151,7 +154,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Text("Needed to read window titles and browser URLs. All data stays on-device.")
+                Text("Needed to read window titles and browser URLs. Live activity stays on this Mac unless you enable optional backups below.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -196,7 +199,12 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
 
                 LabeledContent("Keep raw activity for") {
-                    Picker("Keep raw activity for", selection: $appState.retentionDays) {
+                    Picker("Keep raw activity for", selection: Binding(
+                        get: { appState.retentionDays },
+                        set: { newValue in
+                            handleRetentionChange(newValue)
+                        }
+                    )) {
                         Text("Forever").tag(0)
                         Text("30 days").tag(30)
                         Text("90 days").tag(90)
@@ -216,18 +224,34 @@ struct SettingsView: View {
                     Button("Refresh Analytics") {
                         appState.refreshAnalytics()
                     }
-                    Button("Export CSV…") {
+                    Button("Export CSV to Downloads") {
                         appState.exportReportToDownloads(format: .csv)
                     }
                 }
             }
         }
         .formStyle(.grouped)
-        .padding()
         .navigationTitle("Settings")
+        .confirmationDialog(
+            "Delete activity older than \(pendingRetentionDays ?? 0) days?",
+            isPresented: $showRetentionConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Older Activity", role: .destructive) {
+                if let days = pendingRetentionDays {
+                    appState.retentionDays = days
+                }
+                pendingRetentionDays = nil
+                pendingRetentionImpact = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRetentionDays = nil
+                pendingRetentionImpact = nil
+            }
+        } message: {
+            Text(retentionConfirmationMessage)
+        }
         .onAppear {
-            // Reconcile with the actual login-item service, in case it changed
-            // outside the app since the last visit.
             appState.loginItem.refresh()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -235,9 +259,37 @@ struct SettingsView: View {
         }
     }
 
+    private func handleRetentionChange(_ newDays: Int) {
+        let current = appState.retentionDays
+        guard newDays != current else { return }
+        let isShortening = newDays > 0 && (current == 0 || newDays < current)
+        guard isShortening else {
+            appState.retentionDays = newDays
+            return
+        }
+        Task {
+            let impact = await appState.previewRetentionImpact(olderThan: newDays)
+            if let impact, impact.totalAffected == 0 {
+                appState.retentionDays = newDays
+            } else {
+                pendingRetentionDays = newDays
+                pendingRetentionImpact = impact
+                showRetentionConfirmation = true
+            }
+        }
+    }
+
+    private var retentionConfirmationMessage: String {
+        guard let days = pendingRetentionDays else { return "" }
+        if let impact = pendingRetentionImpact {
+            return "This will permanently delete \(impact.segmentsCount) session(s), \(impact.contentCount) captured page(s), and \(impact.insightsCount) unpinned insight(s) older than \(days) days. Saved daily reports are kept."
+        }
+        return "Sessions, captured content, and unpinned insights older than \(days) days will be permanently deleted. Saved daily reports are kept."
+    }
+
     private var versionString: String {
-        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.0"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
         return "\(v) (\(b))"
     }
 }

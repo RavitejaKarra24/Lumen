@@ -80,12 +80,16 @@ func runBackupTests() async {
         try await store.insert(
             TestSupport.segment(from: base.addingTimeInterval(240), to: base.addingTimeInterval(300), notes: "week 3"))
         let latest = try await service.createBackup(store: store, destination: target, liveDirectory: live)
+        let seriesFolder = latest.deletingLastPathComponent()
 
-        let names = Set(try fm.contentsOfDirectory(atPath: folder.path))
-        checkEqual(names, [BackupService.currentName, BackupService.previousName, "my-backup.zip"], "file count stays fixed")
+        let rootNames = Set(try fm.contentsOfDirectory(atPath: folder.path))
+        check(rootNames.contains("my-backup.zip"), "unrelated root file preserved")
+        check(rootNames.contains(seriesFolder.lastPathComponent), "per-installation series subfolder created")
+        let seriesNames = Set(try fm.contentsOfDirectory(atPath: seriesFolder.path))
+        checkEqual(seriesNames, [BackupService.currentName, BackupService.previousName], "file count stays fixed")
         checkEqual(try notes(in: latest), ["week 1", "week 2", "week 3"], "current backup has all data so far")
         checkEqual(
-            try notes(in: folder.appendingPathComponent(BackupService.previousName)), ["week 1", "week 2"],
+            try notes(in: seriesFolder.appendingPathComponent(BackupService.previousName)), ["week 1", "week 2"],
             "previous backup is the copy it replaced")
 
         do {
@@ -93,7 +97,7 @@ func runBackupTests() async {
                 store: store, destination: target.appendingPathComponent("missing"), liveDirectory: live)
             check(false, "missing destination rejected")
         } catch {
-            checkEqual(Set(try fm.contentsOfDirectory(atPath: folder.path)), names, "failure leaves existing copies")
+            checkEqual(Set(try fm.contentsOfDirectory(atPath: seriesFolder.path)), seriesNames, "failure leaves existing copies")
         }
     }
 

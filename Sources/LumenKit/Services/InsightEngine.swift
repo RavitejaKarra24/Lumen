@@ -212,29 +212,12 @@ enum InsightEngine {
         var seenIdea = Set<String>()
 
         for segment in segments {
-            let sources: [(
-                text: String,
-                actionPatterns: [NSRegularExpression],
-                ideaPatterns: [NSRegularExpression]
-            )] = {
-                var values: [(String, [NSRegularExpression], [NSRegularExpression])] = []
-                if !segment.notes.isEmpty {
-                    values.append((segment.notes, actionPatterns, ideaPatterns))
-                }
-                if let content = contentBySegment[segment.id], content.status == .ready {
-                    // Web content feeds summaries and interests. It is too noisy for tasks:
-                    // headings such as “must watch” or “build faster” are not user intent.
-                    values.append((String(content.text.prefix(4000)), [], []))
-                }
-                return values
-            }()
-
-            for source in sources {
-                for line in source.text.components(separatedBy: .newlines) {
+            if !segment.notes.isEmpty {
+                for line in segment.notes.components(separatedBy: .newlines) {
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard trimmed.count >= 8, trimmed.count <= 280 else { continue }
 
-                    if let action = matchFirst(trimmed, patterns: source.actionPatterns) {
+                    if let action = matchFirst(trimmed, patterns: actionPatterns) {
                         let key = action.lowercased()
                         if seenAction.insert(key).inserted {
                             actions.append(
@@ -249,7 +232,7 @@ enum InsightEngine {
                                 )
                             )
                         }
-                    } else if let idea = matchFirst(trimmed, patterns: source.ideaPatterns) {
+                    } else if let idea = matchFirst(trimmed, patterns: ideaPatterns) {
                         let key = idea.lowercased()
                         if seenIdea.insert(key).inserted {
                             ideas.append(

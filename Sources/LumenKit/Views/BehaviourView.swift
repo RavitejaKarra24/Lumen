@@ -1,11 +1,15 @@
 import SwiftUI
 
 struct BehaviourView: View {
+    private struct GoalSheetItem: Identifiable {
+        let id = UUID()
+        let goal: CreationGoal?
+    }
+
     @Environment(AppState.self) private var appState
     @State private var newProjectName = ""
     @State private var newProjectKeywords = ""
-    @State private var editingGoal: CreationGoal?
-    @State private var showGoalSheet = false
+    @State private var goalSheet: GoalSheetItem?
 
     var body: some View {
         let engine = appState.behaviour
@@ -42,8 +46,8 @@ struct BehaviourView: View {
             }
         }
         .navigationTitle("Behaviour")
-        .sheet(isPresented: $showGoalSheet) {
-            GoalEditorSheet(goal: editingGoal) { goal in
+        .sheet(item: $goalSheet) { item in
+            GoalEditorSheet(goal: item.goal) { goal in
                 Task { await engine.saveGoal(goal) }
             }
         }
@@ -195,7 +199,7 @@ struct BehaviourView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func goalsCard(_ progress: [GoalProgress]) -> some View {
@@ -205,12 +209,12 @@ struct BehaviourView: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    editingGoal = nil
-                    showGoalSheet = true
+                    goalSheet = GoalSheetItem(goal: nil)
                 } label: {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Add goal")
             }
 
             if progress.isEmpty {
@@ -219,8 +223,7 @@ struct BehaviourView: View {
             } else {
                 ForEach(progress) { item in
                     GoalProgressRow(item: item) {
-                        editingGoal = item.goal
-                        showGoalSheet = true
+                        goalSheet = GoalSheetItem(goal: item.goal)
                     } onDelete: {
                         Task { await appState.behaviour.deleteGoal(item.goal) }
                     }
@@ -228,7 +231,7 @@ struct BehaviourView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func weeklyCard(_ weekly: WeeklyPatternReport?) -> some View {
@@ -251,14 +254,28 @@ struct BehaviourView: View {
                 HStack(alignment: .bottom, spacing: 3) {
                     ForEach(weekly.hourBuckets) { bucket in
                         let h = max(4, CGFloat(bucket.deepWorkDuration / maxDeep) * 64)
-                        VStack(spacing: 2) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(Color.blue.opacity(bucket.deepWorkDuration > 0 ? 0.85 : 0.15))
-                                .frame(width: 8, height: h)
-                        }
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.blue.opacity(bucket.deepWorkDuration > 0 ? 0.85 : 0.15))
+                            .frame(width: 8, height: h)
+                            .help("\(WeeklyPatternAnalyzer.formatHour(bucket.hour)): \(DurationFormat.compact(bucket.deepWorkDuration)) deep work")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack {
+                    Text("12am")
+                    Spacer()
+                    Text("6am")
+                    Spacer()
+                    Text("12pm")
+                    Spacer()
+                    Text("6pm")
+                    Spacer()
+                    Text("11pm")
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: 264)
 
                 HStack {
                     metricChip("Active", DurationFormat.compact(weekly.totalActive))
@@ -272,7 +289,7 @@ struct BehaviourView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func streakCard(_ snap: BehaviourSnapshot?) -> some View {
@@ -291,7 +308,7 @@ struct BehaviourView: View {
         }
         .padding(16)
         .frame(width: 220, alignment: .leading)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func projectsCard(_ scores: [ProjectScore], engine: BehaviourEngine) -> some View {
@@ -368,8 +385,12 @@ struct BehaviourView: View {
                             .foregroundStyle(.secondary)
                         HStack(spacing: 12) {
                             Text("Active \(DurationFormat.compact(score.activeDuration))")
-                            Text("Deep \(DurationFormat.compact(score.deepWorkDuration))")
-                            Text(String(format: "Momentum %.0f%%", score.momentum * 100))
+                            if score.isInferred {
+                                Text("\(score.sessionCount) session\(score.sessionCount == 1 ? "" : "s")")
+                            } else {
+                                Text("Creation/Deep \(DurationFormat.compact(score.deepWorkDuration))")
+                                Text(String(format: "Momentum %.0f%%", score.momentum * 100))
+                            }
                         }
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
@@ -379,7 +400,7 @@ struct BehaviourView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func warningsHistory(_ warnings: [BehaviourWarning]) -> some View {
@@ -411,7 +432,7 @@ struct BehaviourView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func metricChip(_ title: String, _ value: String) -> some View {
@@ -436,14 +457,6 @@ struct BehaviourView: View {
         .font(.callout)
     }
 
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-            }
-    }
 }
 
 struct FocusSessionCard: View {
@@ -514,19 +527,17 @@ struct FocusSessionCard: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-                }
-        )
+        .lumenCard()
         .onAppear {
-            durationMinutes = [25, 45, 60, 90].contains(engine.defaultFocusMinutes)
-                ? engine.defaultFocusMinutes
-                : 25
+            syncDuration(from: engine.defaultFocusMinutes)
         }
+        .onChange(of: engine.defaultFocusMinutes) { _, newValue in
+            syncDuration(from: newValue)
+        }
+    }
+
+    private func syncDuration(from minutes: Double) {
+        durationMinutes = [25, 45, 60, 90].contains(minutes) ? minutes : 25
     }
 }
 
@@ -557,11 +568,13 @@ struct GoalProgressRow: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Edit \(item.goal.title)")
                 Button(role: .destructive, action: onDelete) {
                     Image(systemName: "trash")
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Delete \(item.goal.title)")
             }
             GeometryReader { geo in
                 let ratio = CGFloat(min(1, item.goal.metric == .maxDistractionMinutes
@@ -627,7 +640,7 @@ struct GoalEditorSheet: View {
                         id: goal?.id ?? UUID(),
                         title: cleaned,
                         metric: metric,
-                        targetValue: target,
+                        targetValue: metric.clamped(target),
                         isEnabled: enabled,
                         createdAt: goal?.createdAt ?? .now
                     )
@@ -644,41 +657,31 @@ struct GoalEditorSheet: View {
             if let goal {
                 title = goal.title
                 metric = goal.metric
-                target = goal.targetValue
+                target = goal.metric.clamped(goal.targetValue)
                 enabled = goal.isEnabled
             } else {
                 title = GoalMetric.deepWorkMinutes.displayName
                 metric = .deepWorkMinutes
-                target = 120
+                target = GoalMetric.deepWorkMinutes.defaultTarget
             }
         }
         .onChange(of: metric) { _, newValue in
             if goal == nil {
                 title = newValue.displayName
-                target = defaultTarget(newValue)
+                target = newValue.defaultTarget
+            } else {
+                // Always clamp target into the new metric's valid range so the
+                // Slider never holds an out-of-bounds value on edit.
+                target = newValue.clamped(target)
             }
         }
     }
 
     private var rangeForMetric: ClosedRange<Double> {
-        switch metric {
-        case .focusScore: 30...100
-        case .maxDistractionMinutes: 10...240
-        default: 15...480
-        }
+        metric.validRange
     }
 
     private var stepForMetric: Double {
-        metric == .focusScore ? 1 : 5
-    }
-
-    private func defaultTarget(_ metric: GoalMetric) -> Double {
-        switch metric {
-        case .deepWorkMinutes: 120
-        case .creationMinutes: 90
-        case .learningMinutes: 60
-        case .focusScore: 65
-        case .maxDistractionMinutes: 45
-        }
+        metric.step
     }
 }

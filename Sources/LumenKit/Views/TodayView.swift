@@ -20,9 +20,13 @@ struct TodayView: View {
                         deepWorkCard(analytics)
                         appsCard(analytics)
                         sitesCard(analytics)
-                        behaviourTeaser
+                        if Calendar.current.isDateInToday(appState.selectedDay) {
+                            behaviourTeaser
+                        }
                         intelligenceTeaser
-                        liveCard
+                        if Calendar.current.isDateInToday(appState.selectedDay) {
+                            liveCard
+                        }
                     }
                     .padding(24)
                 }
@@ -60,6 +64,7 @@ struct TodayView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .help("Refresh")
+                .accessibilityLabel("Refresh analytics")
             }
         }
     }
@@ -90,9 +95,7 @@ struct TodayView: View {
         if Calendar.current.isDateInYesterday(appState.selectedDay) {
             return "Yesterday"
         }
-        let f = DateFormatter()
-        f.dateStyle = .full
-        return f.string(from: appState.selectedDay)
+        return TimeFormat.fullDate(appState.selectedDay)
     }
 
     private var subtitle: String {
@@ -116,7 +119,7 @@ struct TodayView: View {
             MetricCard(
                 title: "Active",
                 value: DurationFormat.compact(analytics.activeDuration),
-                subtitle: "Focused computer time",
+                subtitle: "Total active computer time",
                 symbol: "bolt.fill",
                 accent: .orange
             )
@@ -169,7 +172,7 @@ struct TodayView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func focusCard(_ analytics: DayAnalytics) -> some View {
@@ -190,7 +193,7 @@ struct TodayView: View {
         }
         .padding(16)
         .frame(width: 260, alignment: .top)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func deepWorkCard(_ analytics: DayAnalytics) -> some View {
@@ -233,13 +236,11 @@ struct TodayView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func blockRange(_ block: DeepWorkBlock) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: block.start)) – \(formatter.string(from: block.end))"
+        "\(TimeFormat.hm(block.start)) – \(TimeFormat.hm(block.end))"
     }
 
     private func appsCard(_ analytics: DayAnalytics) -> some View {
@@ -268,7 +269,7 @@ struct TodayView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private func sitesCard(_ analytics: DayAnalytics) -> some View {
@@ -288,7 +289,7 @@ struct TodayView: View {
                 ForEach(analytics.domainUsages.prefix(5)) { site in
                     UsageBarRow(
                         title: site.domain,
-                        subtitle: "\(site.visitCount) visits",
+                        subtitle: site.visitsLabel,
                         duration: site.duration,
                         total: max(analytics.domainUsages.first?.duration ?? 1, 1),
                         symbol: "globe",
@@ -298,7 +299,7 @@ struct TodayView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private var behaviourTeaser: some View {
@@ -344,7 +345,7 @@ struct TodayView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private var intelligenceTeaser: some View {
@@ -380,7 +381,7 @@ struct TodayView: View {
             .foregroundStyle(.secondary)
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private var liveCard: some View {
@@ -412,7 +413,7 @@ struct TodayView: View {
             }
         }
         .padding(16)
-        .background(cardBackground)
+        .lumenCard()
     }
 
     private var statusPill: some View {
@@ -434,15 +435,6 @@ struct TodayView: View {
             .padding(.vertical, 5)
             .background(color.opacity(0.18), in: Capsule())
             .foregroundStyle(color)
-    }
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-            }
     }
 
     private func labeled(_ title: String, _ value: String) -> some View {

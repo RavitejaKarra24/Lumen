@@ -220,10 +220,8 @@ struct ActivityTimelineView: View {
     }
 
     private func timeRange(_ segment: ActivitySegment) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
         let end = segment.endAt ?? .now
-        return "\(f.string(from: segment.startAt)) – \(f.string(from: end))"
+        return "\(TimeFormat.hms(segment.startAt)) – \(TimeFormat.hms(end))"
     }
 
     private func addTag(to segment: ActivitySegment) {
@@ -278,15 +276,14 @@ struct DayStrip: View {
                             Rectangle()
                                 .fill(color(for: segment))
                                 .frame(width: frame.width, height: segment.isIdle ? 8 : trackHeight)
-                                .offset(x: frame.x, y: segment.isIdle ? trackHeight - 8 : 0)
                                 .overlay(alignment: .leading) {
                                     if segment.id == selection {
                                         Rectangle()
                                             .stroke(Color.primary, lineWidth: 1.5)
                                             .frame(width: max(2, frame.width), height: trackHeight)
-                                            .offset(x: frame.x)
                                     }
                                 }
+                                .offset(x: frame.x, y: segment.isIdle ? trackHeight - 8 : 0)
                                 .onTapGesture { selection = segment.id }
                                 .help(tooltip(for: segment))
                         }
@@ -332,22 +329,17 @@ struct DayStrip: View {
     }
 
     private func tooltip(for segment: ActivitySegment) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
         let label = segment.isIdle ? "Idle" : segment.displayTitle
         let dayDuration = AnalyticsService.clippedDuration(
             segment,
             dayStart: analytics.dayStart,
             dayEnd: analytics.dayEnd
         )
-        return "\(formatter.string(from: segment.startAt)) · \(label) · \(DurationFormat.compact(dayDuration))"
+        return "\(TimeFormat.hm(segment.startAt)) · \(label) · \(DurationFormat.compact(dayDuration))"
     }
 
     private func hourLabel(_ hour: Int) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "ha"
-        let date = Calendar.current.date(byAdding: .hour, value: hour, to: analytics.dayStart) ?? analytics.dayStart
-        return formatter.string(from: date).lowercased()
+        WeeklyPatternAnalyzer.formatHour(hour)
     }
 }
 
@@ -416,10 +408,8 @@ struct TimelineRow: View {
     }
 
     private var timeLabel: String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
         let end = segment.endAt ?? .now
-        return "\(f.string(from: segment.startAt))–\(f.string(from: end))"
+        return "\(TimeFormat.hm(segment.startAt))–\(TimeFormat.hm(end))"
     }
 }
 
@@ -433,57 +423,26 @@ struct FlowTags: View {
                 .foregroundStyle(.tertiary)
                 .font(.callout)
         } else {
-            FlexibleTagWrap(tags: tags, onRemove: onRemove)
-        }
-    }
-}
-
-struct FlexibleTagWrap: View {
-    let tags: [String]
-    var onRemove: (String) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(rows, id: \.self) { row in
-                HStack(spacing: 6) {
-                    ForEach(row, id: \.self) { tag in
-                        HStack(spacing: 4) {
-                            Text(tag)
-                                .font(.caption.weight(.medium))
-                            Button {
-                                onRemove(tag)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .buttonStyle(.plain)
+            FlowLayout(spacing: 6) {
+                ForEach(tags, id: \.self) { tag in
+                    HStack(spacing: 4) {
+                        Text(tag)
+                            .font(.caption.weight(.medium))
+                        Button {
+                            onRemove(tag)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                        .foregroundStyle(.orange)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove tag \(tag)")
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
                 }
             }
         }
-    }
-
-    private var rows: [[String]] {
-        var result: [[String]] = []
-        var current: [String] = []
-        var width = 0
-        for tag in tags {
-            let w = tag.count + 4
-            if width + w > 36, !current.isEmpty {
-                result.append(current)
-                current = [tag]
-                width = w
-            } else {
-                current.append(tag)
-                width += w
-            }
-        }
-        if !current.isEmpty { result.append(current) }
-        return result
     }
 }

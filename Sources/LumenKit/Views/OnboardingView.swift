@@ -66,7 +66,7 @@ struct OnboardingView: View {
                                 .accessibilityIdentifier("onboarding.captureToggle")
 
                                 Text(
-                                    "When enabled, Lumen contacts visited URLs and YouTube to download page text and captions for longer browser sessions. Those sites receive these requests, but Lumen does not upload your activity database. Turn this off at any time in Settings."
+                                    "Optional (off by default). When enabled, Lumen fetches public web pages and YouTube captions for longer browser sessions. Local/intranet hosts and URLs with auth tokens are skipped. Turn this on or off at any time in Settings."
                                 )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -101,13 +101,12 @@ struct OnboardingView: View {
                 Divider()
 
                 HStack {
-                    Text("Goalpost 1 · Recorder")
+                    Text("Local-first · Private windows excluded on best-effort basis")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                     Spacer()
                     Button("Start tracking") {
                         appState.completeOnboarding()
-                        appState.startRecordingIfPossible()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)

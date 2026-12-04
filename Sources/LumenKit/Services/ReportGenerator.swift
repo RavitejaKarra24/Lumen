@@ -1,18 +1,16 @@
 import Foundation
 
 enum ReportGenerator {
-    static func markdown(for analytics: DayAnalytics) -> String {
+    static func markdown(for analytics: DayAnalytics, now: Date = .now) -> String {
         let day = analytics.dayStart
-        let formatter = DateFormatter()
-        formatter.dateStyle = .full
-        formatter.timeStyle = .none
+        let fullDay = day.formatted(date: .complete, time: .omitted)
 
         var lines: [String] = []
         lines.append("# Lumen Daily Report")
         lines.append("")
-        lines.append("**\(formatter.string(from: day))**")
+        lines.append("**\(fullDay)**")
         lines.append("")
-        lines.append("Generated \(ISO8601DateFormatter().string(from: .now))")
+        lines.append("Generated \(now.formatted(.iso8601))")
         lines.append("")
 
         lines.append("## Summary")
@@ -24,22 +22,21 @@ enum ReportGenerator {
         lines.append("| Focus score | \(String(format: "%.0f", analytics.focusScore))/100 |")
         lines.append("| Deep work (≥25m focus blocks) | \(DurationFormat.compact(analytics.deepWorkDuration)) |")
         lines.append("| Context switches | \(analytics.contextSwitches) |")
-        lines.append("| Top app | \(analytics.topAppName) |")
-        lines.append("| Top website | \(analytics.topDomain) |")
+        lines.append("| Top app | \(escapeMarkdownTableCell(analytics.topAppName)) |")
+        lines.append("| Top website | \(escapeMarkdownTableCell(analytics.topDomain)) |")
         lines.append("")
 
         if !analytics.deepWorkBlocks.isEmpty {
-            let blockTimeFormatter = DateFormatter()
-            blockTimeFormatter.dateFormat = "HH:mm"
             lines.append("## Deep work blocks")
             lines.append("")
             lines.append("| Window | Focused | Focus | Apps |")
             lines.append("| --- | --- | --- | --- |")
             for block in analytics.deepWorkBlocks {
-                let window = "\(blockTimeFormatter.string(from: block.start))–\(blockTimeFormatter.string(from: block.end))"
+                let window = "\(formatHM(block.start))–\(formatHM(block.end))"
                 let source = block.isFocusSession ? "Focus session" : block.dominantCategory.displayName
+                let apps = escapeMarkdownTableCell(block.appNames.joined(separator: ", "))
                 lines.append(
-                    "| \(window) | \(DurationFormat.compact(block.focusedDuration)) | \(source) | \(block.appNames.joined(separator: ", ")) |"
+                    "| \(window) | \(DurationFormat.compact(block.focusedDuration)) | \(escapeMarkdownTableCell(source)) | \(apps) |"
                 )
             }
             lines.append("")
@@ -63,13 +60,17 @@ enum ReportGenerator {
         }
         lines.append("")
 
-        // Session kinds (Goalpost 2)
+        let overlappingSegments = analytics.segments.filter {
+            AnalyticsService.clippedDuration($0, dayStart: analytics.dayStart, dayEnd: analytics.dayEnd, now: now) > 0
+        }
+
         var kindDurations: [SessionKind: TimeInterval] = [:]
-        for segment in analytics.segments where !segment.isIdle {
+        for segment in overlappingSegments where !segment.isIdle {
             kindDurations[segment.sessionKind, default: 0] += AnalyticsService.clippedDuration(
                 segment,
                 dayStart: analytics.dayStart,
-                dayEnd: analytics.dayEnd
+                dayEnd: analytics.dayEnd,
+                now: now
             )
         }
         if !kindDurations.isEmpty {
@@ -83,14 +84,17 @@ enum ReportGenerator {
             lines.append("")
         }
 
-        let topical = analytics.segments.flatMap(\.topics)
+        let topical = overlappingSegments.flatMap(\.topics)
         if !topical.isEmpty {
             var counts: [String: Int] = [:]
             for t in topical { counts[t, default: 0] += 1 }
-            let top = counts.sorted { $0.value > $1.value }.prefix(12)
+            let top = counts.sorted {
+                if $0.value == $1.value { return $0.key < $1.key }
+                return $0.value > $1.value
+            }.prefix(12)
             lines.append("## Topics")
             lines.append("")
-            lines.append(top.map { "\($0.key) (\($0.value))" }.joined(separator: " · "))
+            lines.append(top.map { "\(escapeMarkdownInline($0.key)) (\($0.value))" }.joined(separator: " · "))
             lines.append("")
         }
 
@@ -103,7 +107,7 @@ enum ReportGenerator {
             lines.append("| --- | --- | --- |")
             for app in analytics.appUsages.prefix(20) {
                 lines.append(
-                    "| \(app.appName) | \(app.category.displayName) | \(DurationFormat.compact(app.duration)) |"
+                    "| \(escapeMarkdownTableCell(app.appName)) | \(app.category.displayName) | \(DurationFormat.compact(app.duration)) |"
                 )
             }
         }
@@ -118,7 +122,7 @@ enum ReportGenerator {
             lines.append("| --- | --- | --- |")
             for site in analytics.domainUsages.prefix(25) {
                 lines.append(
-                    "| \(site.domain) | \(site.visitCount) | \(DurationFormat.compact(site.duration)) |"
+                    "| \(escapeMarkdownTableCell(site.domain)) | \(site.visitsLabel) | \(DurationFormat.compact(site.duration)) |"
                 )
             }
         }
@@ -126,27 +130,29 @@ enum ReportGenerator {
 
         lines.append("## Timeline")
         lines.append("")
-        let activeSegments = analytics.segments.filter { !$0.isIdle }
+        let activeSegments = overlappingSegments.filter { !$0.isIdle }
         if activeSegments.isEmpty {
             lines.append("_No timeline segments._")
         } else {
-            let timeFormatter = DateFormatter()
-            timeFormatter.dateFormat = "HH:mm"
             for segment in activeSegments {
                 let clippedStart = max(segment.startAt, analytics.dayStart)
-                let clippedEnd = min(segment.endAt ?? .now, analytics.dayEnd)
+                let clippedEnd = min(segment.endAt ?? now, analytics.dayEnd)
                 let clippedDuration = max(0, clippedEnd.timeIntervalSince(clippedStart))
-                let start = timeFormatter.string(from: clippedStart)
-                let end = timeFormatter.string(from: clippedEnd)
-                let label: String
+                guard clippedDuration > 0 else { continue }
+                let start = formatHM(clippedStart)
+                let end = formatHM(clippedEnd)
+                let rawLabel: String
                 if let domain = segment.domain, !domain.isEmpty {
-                    label = "\(domain) · \(segment.appName)"
+                    rawLabel = "\(domain) · \(segment.appName)"
                 } else if !segment.windowTitle.isEmpty {
-                    label = "\(segment.windowTitle) · \(segment.appName)"
+                    rawLabel = "\(segment.windowTitle) · \(segment.appName)"
                 } else {
-                    label = segment.appName
+                    rawLabel = segment.appName
                 }
-                let tags = segment.tags.isEmpty ? "" : " `" + segment.tags.joined(separator: "`, `") + "`"
+                let label = escapeMarkdownInline(rawLabel)
+                let tags = segment.tags.isEmpty
+                    ? ""
+                    : " " + segment.tags.map { "`\(escapeInlineCode($0))`" }.joined(separator: ", ")
                 lines.append(
                     "- **\(start)–\(end)** (\(DurationFormat.compact(clippedDuration))) — \(label) · _\(segment.category.displayName)_\(tags)"
                 )
@@ -154,18 +160,18 @@ enum ReportGenerator {
         }
         lines.append("")
 
-        let tagged = analytics.segments.filter { !$0.tags.isEmpty || !$0.notes.isEmpty }
+        let tagged = overlappingSegments.filter { !$0.tags.isEmpty || !$0.notes.isEmpty }
         if !tagged.isEmpty {
             lines.append("## Tagged sessions")
             lines.append("")
             for segment in tagged {
-                let tagList = segment.tags.joined(separator: ", ")
-                lines.append("### \(segment.displayTitle)")
+                let tagList = segment.tags.map(escapeMarkdownInline).joined(separator: ", ")
+                lines.append("### \(escapeMarkdownInline(segment.displayTitle))")
                 if !tagList.isEmpty {
                     lines.append("- Tags: \(tagList)")
                 }
                 if !segment.notes.isEmpty {
-                    lines.append("- Notes: \(segment.notes)")
+                    lines.append("- Notes: \(escapeMarkdownInline(segment.notes))")
                 }
                 lines.append("")
             }
@@ -177,19 +183,19 @@ enum ReportGenerator {
         return lines.joined(separator: "\n")
     }
 
-    static func markdown(for analytics: DayAnalytics, behaviour: BehaviourSnapshot?) -> String {
-        var base = markdown(for: analytics)
+    static func markdown(for analytics: DayAnalytics, behaviour: BehaviourSnapshot?, now: Date = .now) -> String {
+        var base = markdown(for: analytics, now: now)
         guard let behaviour else { return base }
 
         var extra: [String] = []
         extra.append("## Behaviour")
         extra.append("")
         if let next = behaviour.recommendations.first {
-            extra.append("**Build next:** \(next.title)")
+            extra.append("**Build next:** \(escapeMarkdownInline(next.title))")
             extra.append("")
-            extra.append(next.summary)
+            extra.append(escapeMarkdownInline(next.summary))
             extra.append("")
-            extra.append("_First step:_ \(next.suggestedFirstStep)")
+            extra.append("_First step:_ \(escapeMarkdownInline(next.suggestedFirstStep))")
             extra.append("")
         }
         if !behaviour.goalProgress.isEmpty {
@@ -199,7 +205,7 @@ enum ReportGenerator {
             extra.append("| --- | --- | --- |")
             for item in behaviour.goalProgress {
                 let progress = String(format: "%.0f / %.0f %@", item.currentValue, item.goal.targetValue, item.unitLabel)
-                extra.append("| \(item.goal.title) | \(progress) | \(item.statusLabel) |")
+                extra.append("| \(escapeMarkdownTableCell(item.goal.title)) | \(progress) | \(item.statusLabel) |")
             }
             extra.append("")
         }
@@ -208,7 +214,7 @@ enum ReportGenerator {
             extra.append("")
             for project in behaviour.projectScores.prefix(8) {
                 extra.append(
-                    "- **\(project.project.name)** — score \(String(format: "%.0f", project.score))/100 · \(project.rationale)"
+                    "- **\(escapeMarkdownInline(project.project.name))** — score \(String(format: "%.0f", project.score))/100 · \(escapeMarkdownInline(project.rationale))"
                 )
             }
             extra.append("")
@@ -216,11 +222,10 @@ enum ReportGenerator {
         if let weekly = behaviour.weekly {
             extra.append("### Weekly patterns")
             extra.append("")
-            extra.append(weekly.narrative)
+            extra.append(escapeMarkdownInline(weekly.narrative))
             extra.append("")
         }
 
-        // Insert behaviour section before final footer.
         if let range = base.range(of: "---\n_Report generated by Lumen_") {
             base.replaceSubrange(range, with: extra.joined(separator: "\n") + "\n---\n_Report generated by Lumen_")
         } else {
@@ -229,8 +234,8 @@ enum ReportGenerator {
         return base
     }
 
-    /// One row per session, for spreadsheets and invoicing.
-    static func csv(for analytics: DayAnalytics) -> String {
+    /// One row per overlapping session, safe for spreadsheets (Excel/Sheets/Numbers).
+    static func csv(for analytics: DayAnalytics, now: Date = .now) -> String {
         let stamp = ISO8601DateFormatter()
         stamp.formatOptions = [.withInternetDateTime]
 
@@ -239,8 +244,9 @@ enum ReportGenerator {
         ]
         for segment in analytics.segments {
             let start = max(segment.startAt, analytics.dayStart)
-            let end = min(segment.endAt ?? .now, analytics.dayEnd)
+            let end = min(segment.endAt ?? now, analytics.dayEnd)
             let duration = max(0, end.timeIntervalSince(start))
+            guard duration > 0 else { continue }
             let fields = [
                 stamp.string(from: start),
                 stamp.string(from: end),
@@ -261,13 +267,50 @@ enum ReportGenerator {
         return rows.joined(separator: "\n") + "\n"
     }
 
-    private static func escapeCSV(_ value: String) -> String {
-        // Strip newlines so every session stays on one row, then quote.
+    /// Quotes CSV fields, flattens line breaks, and neutralizes spreadsheet
+    /// formula injection (`=`, `+`, `-`, `@`, tab, or CR prefixes, even after
+    /// leading whitespace).
+    static func escapeCSV(_ value: String) -> String {
         let flattened = value
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
-        return "\"\(flattened.replacingOccurrences(of: "\"", with: "\"\""))\""
+        let trimmedLeading = flattened.drop { $0 == " " || $0 == "\t" }
+        let needsNeutralizing: Bool
+        if let first = flattened.first, first == "\t" || first == "=" || first == "+" || first == "-" || first == "@" {
+            needsNeutralizing = true
+        } else if let firstNonSpace = trimmedLeading.first,
+                  firstNonSpace == "=" || firstNonSpace == "+" || firstNonSpace == "-" || firstNonSpace == "@" {
+            needsNeutralizing = true
+        } else {
+            needsNeutralizing = false
+        }
+        let safe = needsNeutralizing ? "'\(flattened)" : flattened
+        return "\"\(safe.replacingOccurrences(of: "\"", with: "\"\""))\""
+    }
+
+    static func escapeMarkdownTableCell(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "|", with: "\\|")
+    }
+
+    private static func escapeMarkdownInline(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
+    private static func escapeInlineCode(_ value: String) -> String {
+        escapeMarkdownInline(value).replacingOccurrences(of: "`", with: "'")
+    }
+
+    private static func formatHM(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
     }
 
     static func makeSnapshot(from analytics: DayAnalytics, behaviour: BehaviourSnapshot? = nil) -> DailySnapshot {

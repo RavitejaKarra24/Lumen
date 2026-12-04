@@ -34,6 +34,21 @@ enum SessionClassifier {
         "refactor", "debug", "build", "test", "swift", "typescript", "python",
     ]
 
+    private static let educationalKeywords = [
+        "tutorial", "tutorials", "course", "courses", "lesson", "lessons",
+        "learn", "learning", "how to", "introduction", "introductions", "guide", "guides",
+        "explained", "crash course", "lecture", "lectures", "documentary", "documentaries", "interview with",
+        "swift", "swiftui", "python", "rust", "kubernetes", "algorithm", "algorithms", "architecture",
+        "wwdc", "keynote", "keynotes", "deep dive", "handbook", "recipe for", "recipes for",
+    ]
+
+    /// Pre-compiled token-boundary regexes so classification never recompiles
+    /// dozens of regexes per segment on every cycle.
+    private static let meetingRegexes: [NSRegularExpression] = compilePhrases(meetingKeywords)
+    private static let creationRegexes: [NSRegularExpression] = compilePhrases(creationKeywords)
+    private static let deepWorkRegexes: [NSRegularExpression] = compilePhrases(deepWorkKeywords)
+    private static let educationalRegexes: [NSRegularExpression] = compilePhrases(educationalKeywords)
+
     /// - Parameter extractTopics: topic extraction runs an `NLTagger` pass, which is
     ///   too slow for the recorder's polling loop. The recorder passes `false` and
     ///   the intelligence cycle fills topics in later, off the hot path.
@@ -54,7 +69,10 @@ enum SessionClassifier {
         let learningSite = learningDomains.contains { domain == $0 || domain.hasSuffix(".\($0)") }
         let meetingSite = ["meet.google.com", "zoom.us", "teams.microsoft.com", "teams.live.com", "webex.com"]
             .contains { domain == $0 || domain.hasSuffix(".\($0)") }
-        let blob = [title, app, domain, url, contentText?.lowercased() ?? ""].joined(separator: " ")
+        // Use activity metadata (never full webpage body text) for coding/creation
+        // classification so ordinary prose containing words like "build" or "test"
+        // cannot turn product or news pages into coding/deep work.
+        let metadataBlob = [title, app, domain, url].joined(separator: " ")
 
         var kind: SessionKind = .unknown
         // Stored category is a derived result, not a user override. Recompute
@@ -70,7 +88,7 @@ enum SessionClassifier {
         // title words; real conferencing apps/sites remain explicit evidence.
         let titleSuggestsMeeting = !learningSite && !isYouTube(domain: domain, url: url)
             && category != .coding && category != .design
-            && meetingKeywords.contains(where: { containsPhrase(title, $0) })
+            && matchesAny(title, regexes: meetingRegexes)
         if titleSuggestsMeeting || meetingSite
             || bundle.contains("zoom")
             || bundle.contains("teams")
@@ -100,21 +118,20 @@ enum SessionClassifier {
         } else if category == .entertainment {
             kind = .distraction
             category = .entertainment
-        } else if category == .coding || deepWorkKeywords.contains(where: { containsPhrase(blob, $0) }) {
+        } else if category == .coding || matchesAny(metadataBlob, regexes: deepWorkRegexes) {
             kind = segment.duration >= 5 * 60 ? .deepWork : .creation
             category = .coding
-        } else if category == .design || creationKeywords.contains(where: { containsPhrase(blob, $0) }) {
+        } else if category == .design || matchesAny(metadataBlob, regexes: creationRegexes) {
             kind = .creation
             category = category == .other ? .design : category
-        } else if learningDomains.contains(where: { domain == $0 || domain.hasSuffix(".\($0)") })
-            || category == .learning {
-            kind = domain.contains("github") && (title.contains("pull") || blob.contains("issue"))
+        } else if learningSite || category == .learning {
+            kind = domain.contains("github") && (title.contains("pull") || title.contains("issue"))
                 ? .deepWork
                 : .learning
             if kind == .learning { category = .learning }
             if kind == .deepWork { category = .coding }
         } else if researchDomains.contains(where: { domain == $0 || domain.hasSuffix(".\($0)") })
-            || title.contains("search") {
+            || (CategoryClassifier.isBrowser(bundleIdentifier: segment.bundleIdentifier) && title.contains("search")) {
             kind = .research
             category = .browsing
         } else if category == .communication {
@@ -145,10 +162,7 @@ enum SessionClassifier {
         return (kind, topics, category)
     }
 
-    /// Matches a keyword on token boundaries: anchored with `\b` wherever the
-    /// phrase begins or ends with a word character. Substring matching made
-    /// "sync" match `async.swift` and "test" match "latest".
-    private static func containsPhrase(_ blob: String, _ phrase: String) -> Bool {
+    static func compilePhrase(_ phrase: String) -> NSRegularExpression? {
         var pattern = ""
         if phrase.first?.isLetter == true || phrase.first?.isNumber == true {
             pattern += "\\b"
@@ -157,11 +171,17 @@ enum SessionClassifier {
         if phrase.last?.isLetter == true || phrase.last?.isNumber == true {
             pattern += "\\b"
         }
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return blob.contains(phrase)
-        }
-        let range = NSRange(blob.startIndex..<blob.endIndex, in: blob)
-        return regex.firstMatch(in: blob, options: [], range: range) != nil
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    private static func compilePhrases(_ phrases: [String]) -> [NSRegularExpression] {
+        phrases.compactMap(compilePhrase)
+    }
+
+    private static func matchesAny(_ text: String, regexes: [NSRegularExpression]) -> Bool {
+        guard !text.isEmpty else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regexes.contains { $0.firstMatch(in: text, options: [], range: range) != nil }
     }
 
     private static func isYouTube(domain: String, url: String) -> Bool {
@@ -171,16 +191,7 @@ enum SessionClassifier {
     }
 
     private static func looksEducational(title: String, content: String?) -> Bool {
-        // Keep common inflections explicit: token boundaries should reject
-        // accidental substrings, not turn "Guitar tutorials" into distraction.
-        let edu = [
-            "tutorial", "tutorials", "course", "courses", "lesson", "lessons",
-            "learn", "learning", "how to", "introduction", "introductions", "guide", "guides",
-            "explained", "crash course", "lecture", "lectures", "documentary", "documentaries", "interview with",
-            "swift", "swiftui", "python", "rust", "kubernetes", "algorithm", "algorithms", "architecture",
-            "wwdc", "keynote", "keynotes", "deep dive", "handbook", "recipe for", "recipes for",
-        ]
         let blob = (title + " " + (content ?? "")).lowercased()
-        return edu.contains(where: { containsPhrase(blob, $0) })
+        return matchesAny(blob, regexes: educationalRegexes)
     }
 }

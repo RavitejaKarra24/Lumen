@@ -1,26 +1,34 @@
 import AppKit
 import SwiftUI
 
-/// Keeps the tracker alive when the dashboard window closes, and makes sure the
-/// open segment and any batched writes reach disk before the process exits.
+/// Coordinates app-level lifecycle independently of whether the dashboard window
+/// is open (important for login-item launches and menu-bar operation).
+@MainActor
 final class LumenAppDelegate: NSObject, NSApplicationDelegate {
+    static let sharedAppState = AppState()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.sharedAppState.bootstrap()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Lumen lives in the menu bar; closing the dashboard should not stop tracking.
         false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Detached so the wait below cannot deadlock against the main actor.
+        // Stop all timers, observers, and background loops synchronously before
+        // closing the final segment and flushing pending writes.
+        Self.sharedAppState.shutdownServices()
+
+        let store = Self.sharedAppState.store
         let done = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
-            let store = ActivityStore.shared
             do {
                 try await store.closeOpenSegment(at: .now, minimumDuration: 1.5)
             } catch {
                 NSLog("Lumen could not close the final session: %@", error.localizedDescription)
             }
-            // Attempt pending writes even if closing the session failed. Health
-            // is in-memory only; a failure here is not retained after exit.
             do {
                 try await store.flush()
             } catch {
@@ -42,12 +50,33 @@ public enum LumenEntry {
         do {
             try BackupRestore.applyIfPending()
         } catch {
-            // Do not start writers against a failed or half-applied restore.
+            // Initialize and activate NSApplication so the recovery dialog is
+            // visible and interactive instead of stranding the user.
+            let app = NSApplication.shared
+            app.setActivationPolicy(.regular)
+            app.activate(ignoringOtherApps: true)
+
             let alert = NSAlert()
-            alert.messageText = "Lumen could not restore the backup"
-            alert.informativeText = "\(error.localizedDescription) Your current data has been preserved. Resolve the pending restore in Application Support before reopening Lumen."
-            alert.runModal()
-            return
+            alert.alertStyle = .critical
+            alert.messageText = "Lumen could not apply the pending restore"
+            alert.informativeText = "\(error.localizedDescription)\n\nYou can discard the pending restore and launch with your existing data, or quit to inspect Application Support manually."
+            alert.addButton(withTitle: "Discard Pending Restore & Open")
+            alert.addButton(withTitle: "Quit")
+
+            if alert.runModal() == .alertFirstButtonReturn {
+                do {
+                    try BackupRestore.cancelPending()
+                } catch {
+                    let cleanupAlert = NSAlert()
+                    cleanupAlert.alertStyle = .critical
+                    cleanupAlert.messageText = "Could not remove the pending restore"
+                    cleanupAlert.informativeText = "\(error.localizedDescription) Inspect \(BackupRestore.pendingDirectory(for: ActivityStore.defaultDirectory).path) before reopening Lumen."
+                    cleanupAlert.runModal()
+                    return
+                }
+            } else {
+                return
+            }
         }
         LumenApp.main()
     }
@@ -55,7 +84,7 @@ public enum LumenEntry {
 
 struct LumenApp: App {
     @NSApplicationDelegateAdaptor(LumenAppDelegate.self) private var appDelegate
-    @State private var appState = AppState()
+    @State private var appState = LumenAppDelegate.sharedAppState
 
     var body: some Scene {
         Window("Lumen", id: "dashboard") {
@@ -63,7 +92,11 @@ struct LumenApp: App {
                 .environment(appState)
                 .frame(minWidth: 980, minHeight: 640)
                 .onAppear {
+                    appState.isDashboardVisible = true
                     appState.bootstrap()
+                }
+                .onDisappear {
+                    appState.isDashboardVisible = false
                 }
         }
         .defaultSize(width: 1180, height: 760)
@@ -74,12 +107,12 @@ struct LumenApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
-                Button("Export Markdown Report…") {
+                Button("Export Markdown to Downloads") {
                     appState.exportReportToDownloads(format: .markdown)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
 
-                Button("Export Sessions as CSV…") {
+                Button("Export Sessions CSV to Downloads") {
                     appState.exportReportToDownloads(format: .csv)
                 }
             }
@@ -131,7 +164,7 @@ struct LumenApp: App {
         Settings {
             SettingsView()
                 .environment(appState)
-                .frame(width: 560, height: 520)
+                .frame(minWidth: 580, minHeight: 540)
         }
     }
 }
@@ -307,6 +340,7 @@ struct DistractionToast: View {
                 Image(systemName: "arrow.right.circle")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Open Behaviour")
         }
         .padding(14)
         .frame(maxWidth: 720)

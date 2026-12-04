@@ -41,8 +41,7 @@ enum CategoryClassifier {
         "dev.warp.Warp-Stable",
         "com.panic.Nova",
         "com.panic.Transmit",
-        // Figma is intentionally absent: it lives in designBundles, and listing it
-        // here too made coding win by check order on an unambiguous design app.
+        // Figma lives in designBundles, not codingBundles.
     ]
 
     private static let communicationBundles: Set<String> = [
@@ -58,8 +57,6 @@ enum CategoryClassifier {
         "com.tencent.xinWeChat",
         "ru.keepcoder.Telegram",
         "com.facebook.archon",
-        "com.linear",
-        "com.notion.id",
         "com.readdle.smartemail-Mac", // Spark
         "com.superhuman.mail",
     ]
@@ -102,17 +99,22 @@ enum CategoryClassifier {
         "com.microsoft.Powerpoint",
         "com.microsoft.Outlook",
         "md.obsidian",
+        "com.linear",
+        "com.notion.id",
         "com.culturedcode.ThingsMac",
         "com.todoist.mac.Todoist",
         "com.omnigroup.OmniFocus3",
         "com.omnigroup.OmniFocus4",
         "com.apple.dt.Instruments",
-        "com.raycast.macos",
+    ]
+
+    private static let systemBundles: Set<String> = [
         "com.apple.finder",
+        "com.apple.AppStore",
+        "com.raycast.macos",
     ]
 
     private static let entertainmentBundles: Set<String> = [
-        "com.apple.AppStore",
         "com.valvesoftware.steam",
         "com.twitch.desktop",
         "tv.twitch",
@@ -195,14 +197,19 @@ enum CategoryClassifier {
         if communicationBundles.contains(bundleIdentifier) { return .communication }
         if mediaBundles.contains(bundleIdentifier) { return .media }
         if productivityBundles.contains(bundleIdentifier) { return .productivity }
+        if systemBundles.contains(bundleIdentifier) { return .system }
         if entertainmentBundles.contains(bundleIdentifier) { return .entertainment }
         if isBrowser(bundleIdentifier: bundleIdentifier) { return .browsing }
 
-        let lowered = appName.lowercased()
-        if lowered.contains("code") || lowered.contains("terminal") || lowered.contains("xcode") {
+        let tokens = Set(
+            appName.lowercased()
+                .split { !$0.isLetter && !$0.isNumber }
+                .map(String.init)
+        )
+        if tokens.contains("code") || tokens.contains("vscode") || tokens.contains("terminal") || tokens.contains("xcode") {
             return .coding
         }
-        if lowered.contains("slack") || lowered.contains("mail") || lowered.contains("message") {
+        if tokens.contains("slack") || tokens.contains("mail") || tokens.contains("messages") || tokens.contains("message") {
             return .communication
         }
 
@@ -217,21 +224,32 @@ enum CategoryClassifier {
         host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
+    /// Parses a web domain from an HTTP(S) URL or a bare host. Rejects non-HTTP
+    /// schemes such as `file://`, `about:`, or `chrome://` so local paths never
+    /// appear as a website called `file:`.
     static func domain(from urlString: String?) -> String? {
-        guard let urlString, !urlString.isEmpty else { return nil }
-        if let url = URL(string: urlString), let host = url.host, !host.isEmpty {
-            return host.lowercased()
+        guard let raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else { return nil }
+
+        if let url = URL(string: raw), let scheme = url.scheme?.lowercased() {
+            guard scheme == "http" || scheme == "https",
+                  let host = url.host?.lowercased(),
+                  !host.isEmpty
+            else { return nil }
+            return host
         }
-        // Bare host pasted without scheme
-        if !urlString.contains(" "), urlString.contains(".") {
-            return urlString
-                .replacingOccurrences(of: "https://", with: "")
-                .replacingOccurrences(of: "http://", with: "")
-                .split(separator: "/")
-                .first
-                .map(String.init)?
-                .lowercased()
-        }
-        return nil
+
+        // Bare host pasted without a scheme (must not contain another scheme prefix).
+        guard !raw.contains(" "),
+              !raw.contains("://"),
+              raw.contains("."),
+              let firstSegment = raw.split(separator: "/").first.map(String.init),
+              !firstSegment.hasSuffix(":"),
+              let url = URL(string: "https://\(raw)"),
+              let host = url.host?.lowercased(),
+              host.contains(".")
+        else { return nil }
+        return host
     }
 }

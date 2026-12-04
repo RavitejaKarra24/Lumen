@@ -1,13 +1,15 @@
+import Compression
 import Foundation
 
 /// Reads the active URL from Firefox-family session recovery data.
 ///
 /// Firefox and Zen do not always expose their browser chrome through macOS
-/// Accessibility. Their session store still records each tab's URL, title, and
-/// last-access time, so it provides a non-invasive fallback that does not
-/// focus the address bar or alter the clipboard.
+/// Accessibility. Their session store records each non-private tab's URL, title,
+/// and last-access time. When the foreground window title does not match any
+/// saved tab (such as Private Browsing windows or new tabs), this reader returns
+/// `nil` instead of attributing an unrelated background tab.
 final class MozillaSessionReader: @unchecked Sendable {
-    private struct Tab {
+    struct Tab: Sendable, Equatable {
         var title: String
         var urlString: String
         var lastAccessed: Int64
@@ -24,7 +26,8 @@ final class MozillaSessionReader: @unchecked Sendable {
     private var cache: Cache?
 
     func activeURL(bundleIdentifier: String, windowTitle: String) -> String? {
-        guard let root = profileRoot(bundleIdentifier: bundleIdentifier),
+        guard !BrowserInspector.isPrivateWindowTitle(windowTitle, bundleIdentifier: bundleIdentifier),
+              let root = profileRoot(bundleIdentifier: bundleIdentifier),
               let sessionURL = newestSessionStore(in: root),
               let values = try? sessionURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
               let modificationDate = values.contentModificationDate,
@@ -51,9 +54,16 @@ final class MozillaSessionReader: @unchecked Sendable {
             )
         }
 
+        return Self.selectMatchingTabURL(windowTitle: windowTitle, tabs: tabs)
+    }
+
+    /// Requires a verified normalized title match; returns `nil` rather than
+    /// guessing a background tab when the title is empty or unmatched.
+    static func selectMatchingTabURL(windowTitle: String, tabs: [Tab]) -> String? {
         let normalizedWindowTitle = normalizedTitle(windowTitle)
+        guard !normalizedWindowTitle.isEmpty else { return nil }
         let matchingTabs = tabs.filter { normalizedTitle($0.title) == normalizedWindowTitle }
-        return (matchingTabs.isEmpty ? tabs : matchingTabs)
+        return matchingTabs
             .max { $0.lastAccessed < $1.lastAccessed }?
             .urlString
     }
@@ -108,14 +118,16 @@ final class MozillaSessionReader: @unchecked Sendable {
 
         var tabs: [Tab] = []
         for window in windows {
+            if let isPrivate = window["isPrivate"] as? Bool, isPrivate { continue }
             guard let rawTabs = window["tabs"] as? [[String: Any]] else { continue }
             for rawTab in rawTabs {
+                if let isPrivate = rawTab["isPrivate"] as? Bool, isPrivate { continue }
                 guard let entries = rawTab["entries"] as? [[String: Any]], !entries.isEmpty else { continue }
                 let requestedIndex = (rawTab["index"] as? NSNumber)?.intValue ?? entries.count
                 let entryIndex = min(max(requestedIndex - 1, 0), entries.count - 1)
                 let entry = entries[entryIndex]
                 guard let urlString = entry["url"] as? String,
-                      isTrackableURL(urlString)
+                      Self.isTrackableURL(urlString)
                 else { continue }
 
                 tabs.append(Tab(
@@ -128,36 +140,72 @@ final class MozillaSessionReader: @unchecked Sendable {
         return tabs
     }
 
-    private func normalizedTitle(_ title: String) -> String {
-        title
-            .replacingOccurrences(of: " — Mozilla Firefox", with: "")
-            .replacingOccurrences(of: " - Mozilla Firefox", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+    static func normalizedTitle(_ title: String) -> String {
+        var result = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = [
+            " — Mozilla Firefox",
+            " - Mozilla Firefox",
+            " — Firefox Developer Edition",
+            " - Firefox Developer Edition",
+            " — Zen Browser",
+            " - Zen Browser",
+            " — Zen",
+            " - Zen",
+        ]
+        for suffix in suffixes where result.hasSuffix(suffix) {
+            result = String(result.dropLast(suffix.count))
+            break
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private func isTrackableURL(_ value: String) -> Bool {
+    static func isTrackableURL(_ value: String) -> Bool {
         guard let scheme = URL(string: value)?.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https" || scheme == "file"
+        return scheme == "http" || scheme == "https"
     }
 
     /// Decodes Firefox's `mozLz40\0` header followed by a size-prefixed raw LZ4 block.
     static func decompressMozillaLZ4(_ data: Data) -> Data? {
-        let bytes = [UInt8](data)
-        let magic = Array("mozLz40\0".utf8)
-        guard bytes.count >= 12,
-              Array(bytes.prefix(8)) == magic
-        else { return nil }
+        let magic = Data("mozLz40\0".utf8)
+        guard data.count >= 12, data.prefix(8) == magic else { return nil }
 
-        let expectedSize = Int(bytes[8])
-            | (Int(bytes[9]) << 8)
-            | (Int(bytes[10]) << 16)
-            | (Int(bytes[11]) << 24)
+        let expectedSize = Int(data[data.startIndex + 8])
+            | (Int(data[data.startIndex + 9]) << 8)
+            | (Int(data[data.startIndex + 10]) << 16)
+            | (Int(data[data.startIndex + 11]) << 24)
         guard expectedSize >= 0, expectedSize <= 256 * 1024 * 1024 else { return nil }
+        if expectedSize == 0 { return data.count == 12 ? Data() : nil }
 
+        // Prefer Apple's native Compression framework for fast raw LZ4 decoding.
+        let payload = data.subdata(in: (data.startIndex + 12)..<data.endIndex)
+        var destination = Data(count: expectedSize)
+        let decodedSize = destination.withUnsafeMutableBytes { dstBuffer in
+            payload.withUnsafeBytes { srcBuffer in
+                guard let dstPtr = dstBuffer.bindMemory(to: UInt8.self).baseAddress,
+                      let srcPtr = srcBuffer.bindMemory(to: UInt8.self).baseAddress
+                else { return 0 }
+                return compression_decode_buffer(
+                    dstPtr,
+                    expectedSize,
+                    srcPtr,
+                    payload.count,
+                    nil,
+                    COMPRESSION_LZ4_RAW
+                )
+            }
+        }
+        if decodedSize == expectedSize {
+            return destination
+        }
+
+        // Fallback to strict block decoder if Compression rejected edge padding.
+        return decompressRawLZ4Fallback(payload: [UInt8](payload), expectedSize: expectedSize)
+    }
+
+    private static func decompressRawLZ4Fallback(payload bytes: [UInt8], expectedSize: Int) -> Data? {
         var output: [UInt8] = []
         output.reserveCapacity(expectedSize)
-        var cursor = 12
+        var cursor = 0
 
         while cursor < bytes.count {
             let token = bytes[cursor]

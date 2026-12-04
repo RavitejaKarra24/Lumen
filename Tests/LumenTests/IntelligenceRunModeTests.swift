@@ -205,8 +205,10 @@ func runIntelligenceModeTests() async {
         let store = TestSupport.makeStore()
         try await store.insert(eligibleSegment())
         try await store.insert(eligibleSegment())
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: "intel.autoCapture")
         let mock = MockCapture()
-        let service = IntelligenceService(store: store, defaults: makeDefaults(), capture: mock)
+        let service = IntelligenceService(store: store, defaults: defaults, capture: mock)
         defer { service.stop() }
         await mock.setOnCapture { @MainActor [weak service] _ in
             service?.autoCaptureEnabled = false

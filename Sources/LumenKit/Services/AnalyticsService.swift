@@ -13,6 +13,14 @@ struct DomainUsage: Identifiable, Sendable {
     var domain: String
     var duration: TimeInterval
     var visitCount: Int
+    var carriedOver: Bool = false
+
+    var visitsLabel: String {
+        if visitCount == 0 && carriedOver {
+            return "carried over"
+        }
+        return "\(visitCount) visit\(visitCount == 1 ? "" : "s")"
+    }
 }
 
 struct CategoryUsage: Identifiable, Sendable {
@@ -83,20 +91,19 @@ enum AnalyticsService {
         day: Date,
         segments all: [ActivitySegment],
         focusSessions: [FocusSession] = [],
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        now: Date = .now
     ) -> DayAnalytics {
         let (start, end) = dayInterval(for: day, calendar: calendar)
         let segments = all
-            .filter { segment in
-                let segEnd = segment.endAt ?? .now
-                return segment.startAt < end && segEnd >= start
-            }
+            .filter { ActivityStore.overlaps($0, start: start, end: end, now: now) }
             .sorted { $0.startAt < $1.startAt }
         return analyze(
             segments: segments,
             focusSessions: focusSessions,
             dayStart: start,
-            dayEnd: end
+            dayEnd: end,
+            now: now
         )
     }
 
@@ -104,11 +111,12 @@ enum AnalyticsService {
         segments: [ActivitySegment],
         focusSessions: [FocusSession] = [],
         dayStart: Date,
-        dayEnd: Date
+        dayEnd: Date,
+        now: Date = .now
     ) -> DayAnalytics {
         var appDurations: [String: (name: String, duration: TimeInterval)] = [:]
         var appCategoryDurations: [String: [ActivityCategory: TimeInterval]] = [:]
-        var domainDurations: [String: (duration: TimeInterval, visits: Int)] = [:]
+        var domainDurations: [String: (duration: TimeInterval, visits: Int, carriedOver: Bool)] = [:]
         var categoryDurations: [ActivityCategory: TimeInterval] = [:]
 
         var active: TimeInterval = 0
@@ -118,21 +126,22 @@ enum AnalyticsService {
         var focusedSpans: [FocusedSpan] = []
         var switches = 0
         var previousBundle: String?
+        var overlappingSegments: [ActivitySegment] = []
 
         for segment in segments {
-            let clipped = clippedDuration(segment, dayStart: dayStart, dayEnd: dayEnd)
+            let clipped = clippedDuration(segment, dayStart: dayStart, dayEnd: dayEnd, now: now)
             guard clipped > 0 else { continue }
+            overlappingSegments.append(segment)
 
             if segment.isIdle {
                 idle += clipped
-                // Stepping away and returning to the same app is not a context switch.
                 continue
             }
 
             active += clipped
             weightedFocus += clipped * segment.category.focusWeight
             let clippedStart = max(segment.startAt, dayStart)
-            let clippedEnd = min(segment.endAt ?? .now, dayEnd)
+            let clippedEnd = min(segment.endAt ?? now, dayEnd)
             activeIntervals.append((start: clippedStart, end: clippedEnd))
 
             if isFocusedWork(segment) {
@@ -158,9 +167,14 @@ enum AnalyticsService {
             categoryDurations[segment.category, default: 0] += clipped
 
             if let domain = segment.domain, !domain.isEmpty {
-                let prior = domainDurations[domain] ?? (0, 0)
-                let visitBump = segment.startAt >= dayStart && segment.startAt < dayEnd ? 1 : 0
-                domainDurations[domain] = (prior.0 + clipped, prior.1 + visitBump)
+                let prior = domainDurations[domain] ?? (0, 0, false)
+                let startedToday = segment.startAt >= dayStart && segment.startAt < dayEnd
+                let visitBump = startedToday ? 1 : 0
+                domainDurations[domain] = (
+                    prior.duration + clipped,
+                    prior.visits + visitBump,
+                    prior.carriedOver || !startedToday
+                )
             }
 
             if let previousBundle, previousBundle != key {
@@ -184,7 +198,14 @@ enum AnalyticsService {
             .sorted { $0.duration > $1.duration }
 
         let domains = domainDurations
-            .map { DomainUsage(domain: $0.key, duration: $0.value.duration, visitCount: $0.value.visits) }
+            .map {
+                DomainUsage(
+                    domain: $0.key,
+                    duration: $0.value.duration,
+                    visitCount: $0.value.visits,
+                    carriedOver: $0.value.carriedOver
+                )
+            }
             .sorted { $0.duration > $1.duration }
 
         let categories = categoryDurations
@@ -193,11 +214,14 @@ enum AnalyticsService {
 
         // Any active time inside an explicit focus session is focused work by
         // definition, whatever the app happened to be.
+        let sortedActive = activeIntervals.sorted { $0.start < $1.start }
         for session in focusSessions {
             let focusStart = max(session.startAt, dayStart)
-            let focusEnd = min(session.endAt ?? .now, min(session.scheduledEndAt, dayEnd))
+            let focusEnd = min(session.endAt ?? now, min(session.scheduledEndAt, dayEnd))
             guard focusEnd > focusStart else { continue }
-            for activeInterval in activeIntervals {
+            for activeInterval in sortedActive {
+                if activeInterval.start >= focusEnd { break }
+                if activeInterval.end <= focusStart { continue }
                 let start = max(focusStart, activeInterval.start)
                 let end = min(focusEnd, activeInterval.end)
                 if end > start {
@@ -233,7 +257,7 @@ enum AnalyticsService {
             appUsages: apps,
             domainUsages: domains,
             categoryUsages: categories,
-            segments: segments,
+            segments: overlappingSegments,
             topAppName: apps.first?.appName ?? "—",
             topDomain: domains.first?.domain ?? "—",
             deepWorkDuration: deepWork,
@@ -252,12 +276,6 @@ enum AnalyticsService {
         var isFocusSession: Bool
     }
 
-    /// Merges overlapping and near-adjacent focused spans into blocks, then keeps
-    /// the ones long enough to count as deep work.
-    ///
-    /// The recorder splits a segment on every window-title change, so a two-hour
-    /// coding session arrives here as dozens of short spans. Testing each span on
-    /// its own would find no deep work at all.
     static func deepWorkBlocks(
         from spans: [FocusedSpan],
         gapTolerance: TimeInterval = deepWorkGapTolerance,
@@ -300,7 +318,6 @@ enum AnalyticsService {
         }
 
         return runs.compactMap { run -> DeepWorkBlock? in
-            // A deliberate focus session always counts, even if it was cut short.
             guard run.isFocusSession || run.end.timeIntervalSince(run.start) >= minimumBlock else {
                 return nil
             }
@@ -320,8 +337,6 @@ enum AnalyticsService {
         }
     }
 
-    /// Overlaps merged away; the result is the actual covered time, which is
-    /// what every deep-work total must count.
     static func mergedIntervals(_ intervals: [(start: Date, end: Date)]) -> [DateInterval] {
         let sorted = intervals.sorted { $0.start < $1.start }
         guard var current = sorted.first else { return [] }
@@ -343,25 +358,22 @@ enum AnalyticsService {
         mergedIntervals(intervals).reduce(0) { $0 + $1.duration }
     }
 
-    /// Deep-work seconds per calendar day across a whole history, in one pass.
-    ///
-    /// Cheaper than running `analyze` once per day when computing streaks, while
-    /// staying consistent with `analyze`: split the original focused spans at
-    /// midnight before merging and qualifying each day's blocks. In particular,
-    /// a focus-session anchor on one day must not waive the minimum block length
-    /// on another day. Merged covered intervals exclude interruptions from totals.
-    static func deepWorkSecondsByDay(
+    /// Deep-work blocks per calendar day across a set of segments and focus sessions.
+    /// Uses a sorted two-pointer sweep over merged active intervals ($O((S+F)\log(S+F))$)
+    /// instead of an $O(F \times S)$ nested loop.
+    static func deepWorkBlocksByDay(
         segments: [ActivitySegment],
         focusSessions: [FocusSession],
-        calendar: Calendar = .current
-    ) -> [Date: TimeInterval] {
+        calendar: Calendar = .current,
+        now: Date = .now
+    ) -> [Date: [DeepWorkBlock]] {
         var spans: [FocusedSpan] = []
-        var activeIntervals: [(start: Date, end: Date)] = []
+        var rawActiveIntervals: [(start: Date, end: Date)] = []
 
         for segment in segments where !segment.isIdle {
-            let end = segment.endAt ?? .now
+            let end = segment.endAt ?? now
             guard end > segment.startAt else { continue }
-            activeIntervals.append((segment.startAt, end))
+            rawActiveIntervals.append((segment.startAt, end))
             if isFocusedWork(segment) {
                 spans.append(
                     FocusedSpan(
@@ -375,13 +387,24 @@ enum AnalyticsService {
             }
         }
 
-        for session in focusSessions {
-            let start = session.startAt
-            let end = min(session.endAt ?? .now, session.scheduledEndAt)
-            guard end > start else { continue }
-            for interval in activeIntervals {
-                let overlapStart = max(start, interval.start)
-                let overlapEnd = min(end, interval.end)
+        let activeMerged = mergedIntervals(rawActiveIntervals)
+        let sortedSessions = focusSessions
+            .compactMap { session -> (start: Date, end: Date, title: String)? in
+                let end = min(session.endAt ?? now, session.scheduledEndAt)
+                guard end > session.startAt else { return nil }
+                return (session.startAt, end, session.title)
+            }
+            .sorted { $0.start < $1.start }
+
+        var activeIdx = 0
+        for session in sortedSessions {
+            while activeIdx < activeMerged.count && activeMerged[activeIdx].end <= session.start {
+                activeIdx += 1
+            }
+            var scan = activeIdx
+            while scan < activeMerged.count && activeMerged[scan].start < session.end {
+                let overlapStart = max(session.start, activeMerged[scan].start)
+                let overlapEnd = min(session.end, activeMerged[scan].end)
                 if overlapEnd > overlapStart {
                     spans.append(
                         FocusedSpan(
@@ -393,6 +416,7 @@ enum AnalyticsService {
                         )
                     )
                 }
+                scan += 1
             }
         }
 
@@ -403,6 +427,7 @@ enum AnalyticsService {
                 let dayStart = calendar.startOfDay(for: cursor)
                 let nextDay = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? span.end
                 let chunkEnd = min(span.end, nextDay)
+                guard chunkEnd > cursor else { break }
                 spansByDay[dayStart, default: []].append(
                     FocusedSpan(
                         start: cursor,
@@ -416,23 +441,47 @@ enum AnalyticsService {
             }
         }
 
-        var totals: [Date: TimeInterval] = [:]
+        var result: [Date: [DeepWorkBlock]] = [:]
         for (day, daySpans) in spansByDay {
-            totals[day] = deepWorkBlocks(from: daySpans).reduce(0) { $0 + $1.focusedDuration }
+            result[day] = deepWorkBlocks(from: daySpans)
+        }
+        return result
+    }
+
+    static func deepWorkSecondsByDay(
+        segments: [ActivitySegment],
+        focusSessions: [FocusSession],
+        calendar: Calendar = .current,
+        now: Date = .now
+    ) -> [Date: TimeInterval] {
+        let blocksByDay = deepWorkBlocksByDay(
+            segments: segments,
+            focusSessions: focusSessions,
+            calendar: calendar,
+            now: now
+        )
+        var totals: [Date: TimeInterval] = [:]
+        for (day, blocks) in blocksByDay {
+            totals[day] = blocks.reduce(0) { $0 + $1.focusedDuration }
         }
         return totals
     }
 
-    static func clippedDuration(_ segment: ActivitySegment, dayStart: Date, dayEnd: Date) -> TimeInterval {
+    static func clippedDuration(
+        _ segment: ActivitySegment,
+        dayStart: Date,
+        dayEnd: Date,
+        now: Date = .now
+    ) -> TimeInterval {
         let start = max(segment.startAt, dayStart)
-        let end = min(segment.endAt ?? .now, dayEnd)
+        let end = min(segment.endAt ?? now, dayEnd)
         return max(0, end.timeIntervalSince(start))
     }
 }
 
 enum DurationFormat {
     static func compact(_ interval: TimeInterval) -> String {
-        let total = Int(interval.rounded())
+        let total = max(0, Int(interval.rounded()))
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let seconds = total % 60

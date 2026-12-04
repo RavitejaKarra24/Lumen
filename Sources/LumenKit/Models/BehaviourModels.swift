@@ -37,6 +37,32 @@ enum GoalMetric: String, Codable, CaseIterable, Identifiable, Sendable {
         default: "min"
         }
     }
+
+    var validRange: ClosedRange<Double> {
+        switch self {
+        case .focusScore: 30...100
+        case .maxDistractionMinutes: 10...240
+        default: 15...480
+        }
+    }
+
+    var step: Double {
+        self == .focusScore ? 1 : 5
+    }
+
+    var defaultTarget: Double {
+        switch self {
+        case .deepWorkMinutes: 120
+        case .creationMinutes: 90
+        case .learningMinutes: 60
+        case .focusScore: 65
+        case .maxDistractionMinutes: 45
+        }
+    }
+
+    func clamped(_ value: Double) -> Double {
+        min(validRange.upperBound, max(validRange.lowerBound, value))
+    }
 }
 
 struct CreationGoal: Identifiable, Codable, Hashable, Sendable {

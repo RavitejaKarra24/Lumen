@@ -26,6 +26,11 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "${RUN_TESTS}" == "1" ]]; then
+  log "==> Running LumenTests regression harness"
+  swift run --package-path "${ROOT_DIR}/Tests" LumenTests
+fi
+
 OLD_DESIGNATED_REQUIREMENT=""
 if [[ -d "${APP_BUNDLE}" ]]; then
   OLD_DESIGNATED_REQUIREMENT=$(codesign -dr - "${APP_BUNDLE}" 2>&1 | tail -1 || true)
@@ -35,12 +40,6 @@ log "==> Killing existing ${APP_NAME} instances"
 pkill -f "${APP_PROCESS_PATTERN}" 2>/dev/null || true
 pkill -f "${DEBUG_PROCESS_PATTERN}" 2>/dev/null || true
 pkill -f "${RELEASE_PROCESS_PATTERN}" 2>/dev/null || true
-pkill -x "${APP_NAME}" 2>/dev/null || true
-
-if [[ "${RUN_TESTS}" == "1" ]]; then
-  log "==> swift test"
-  swift test -q
-fi
 
 HOST_ARCH="$(uname -m)"
 ARCHES_VALUE="${HOST_ARCH}"

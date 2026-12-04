@@ -4,7 +4,7 @@ import Foundation
 /// separate concerns so a view appearing can never trigger network requests
 /// unless the capture preference (or an explicit user action) allows it.
 enum IntelligenceRunMode: Sendable {
-    /// Background cycle: fetch only when auto-capture is enabled.
+    /// Background cycle: fetch only when auto-capture is enabled and tracking is active.
     case automatic
     /// Classification + insights only; never touches the network.
     case localOnly
@@ -17,6 +17,7 @@ protocol ContentCapturing: Sendable {
 }
 
 /// Orchestrates content capture, classification, and insight generation.
+/// Heavy NLP classification and insight analysis run off `@MainActor`.
 @MainActor
 @Observable
 final class IntelligenceService {
@@ -27,8 +28,11 @@ final class IntelligenceService {
     private(set) var report: IntelligenceReport?
     private(set) var insights: [InsightRecord] = []
     private(set) var recentArtifacts: [ContentArtifact] = []
+    private(set) var isTrackingPaused = false
     private var reportsByDay: [Date: IntelligenceReport] = [:]
     private var artifactsByDay: [Date: [ContentArtifact]] = [:]
+    private var cacheOrder: [Date] = []
+    private static let maxCachedDays = 14
 
     var autoCaptureEnabled: Bool {
         didSet {
@@ -42,12 +46,17 @@ final class IntelligenceService {
         didSet { defaults.set(minimumCaptureDuration, forKey: "intel.minCaptureDuration") }
     }
 
+    /// Optional predicate used by the periodic loop to skip background cycles
+    /// when tracking is paused or the user is idle.
+    @ObservationIgnored var shouldSkipAutomaticCycle: (() -> Bool)?
+
     private let store: ActivityStore
     private let capture: any ContentCapturing
     private let defaults: UserDefaults
     private var loopTask: Task<Void, Never>?
     private var activeCaptureTask: Task<ContentArtifact, Never>?
     private var activeCaptureIsAutomatic = false
+    private var cycleWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
 
     init(
         store: ActivityStore = .shared,
@@ -57,8 +66,10 @@ final class IntelligenceService {
         self.store = store
         self.defaults = defaults
         self.capture = capture
+        // Explicit opt-in: never send background network requests to visited URLs
+        // unless the user enables page capture.
         let auto = defaults.object(forKey: "intel.autoCapture") as? Bool
-        autoCaptureEnabled = auto ?? true
+        autoCaptureEnabled = auto ?? false
         let minDur = defaults.object(forKey: "intel.minCaptureDuration") as? Double
         minimumCaptureDuration = minDur ?? 45
     }
@@ -66,10 +77,11 @@ final class IntelligenceService {
     func start() {
         guard loopTask == nil else { return }
         loopTask = Task { [weak self] in
-            // Initial delay so recorder can create segments first.
             try? await Task.sleep(for: .seconds(8))
             while !Task.isCancelled {
-                await self?.runCycle()
+                if let self, !self.isTrackingPaused, self.shouldSkipAutomaticCycle?() != true {
+                    await self.runCycle()
+                }
                 try? await Task.sleep(for: .seconds(45))
             }
         }
@@ -81,18 +93,64 @@ final class IntelligenceService {
         activeCaptureTask?.cancel()
     }
 
-    /// Explicit analysis. The default mode still respects the capture setting;
-    /// pass `.full` only for a deliberate fetch/retry action.
+    /// Pausing tracking cancels any in-flight automatic network fetch and
+    /// prevents background fetching until resumed.
+    func setTrackingPaused(_ paused: Bool) {
+        isTrackingPaused = paused
+        if paused, activeCaptureIsAutomatic {
+            activeCaptureTask?.cancel()
+        }
+    }
+
+    func invalidateCache(for day: Date? = nil) {
+        if let day {
+            let key = Calendar.current.startOfDay(for: day)
+            reportsByDay.removeValue(forKey: key)
+            artifactsByDay.removeValue(forKey: key)
+            cacheOrder.removeAll { $0 == key }
+        } else {
+            reportsByDay.removeAll()
+            artifactsByDay.removeAll()
+            cacheOrder.removeAll()
+        }
+    }
+
+    /// Explicit analysis. Waits cleanly via continuations (no polling loop)
+    /// when another cycle is already running, and exits immediately if cancelled.
     func runNow(for day: Date = .now, mode: IntelligenceRunMode = .automatic) async {
         while isRunning {
-            do {
-                try await Task.sleep(for: .milliseconds(200))
-            } catch {
-                return
+            guard !Task.isCancelled else { return }
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if !isRunning || Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        cycleWaiters.append((id: waiterID, continuation: continuation))
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resumeWaiter(id: waiterID)
+                }
             }
+            guard !Task.isCancelled else { return }
         }
         guard !Task.isCancelled else { return }
         await runCycle(forceDay: day, mode: mode)
+    }
+
+    private func resumeWaiter(id: UUID) {
+        if let idx = cycleWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = cycleWaiters.remove(at: idx)
+            entry.continuation.resume()
+        }
+    }
+
+    private func resumeNextWaiter() {
+        guard !cycleWaiters.isEmpty else { return }
+        let next = cycleWaiters.removeFirst()
+        next.continuation.resume()
     }
 
     func report(for day: Date) -> IntelligenceReport? {
@@ -112,69 +170,59 @@ final class IntelligenceService {
             isRunning = false
             progressLabel = ""
             lastRunAt = .now
+            resumeNextWaiter()
         }
 
         do {
             try await store.loadIfNeeded()
-            // Read revisions first. A mutation between these actor calls then
-            // causes a conservative skip, never authorizes stale evidence with
-            // a revision obtained after that evidence was read.
-            let revisions = try await store.allSegmentRevisions()
-            let all = try await store.allSegments()
-            try Task.checkCancellation()
             let day = forceDay ?? .now
             let (dayStart, dayEnd) = AnalyticsService.dayInterval(for: day)
-            let daySegments = all.filter { segment in
-                let end = segment.endAt ?? .now
-                return segment.startAt < dayEnd && end >= dayStart
-            }
+            // Read revisions first, then only the target day's segments (not all history).
+            let revisions = try await store.allSegmentRevisions()
+            let daySegments = try await store.segments(from: dayStart, to: dayEnd)
+            try Task.checkCancellation()
 
-            // 1) Classify all day segments missing kind / refresh closed ones.
-            // Classifier-owned fields are written as revision-checked patches:
-            // a tag/note/timestamp change that happens during the cycle wins
-            // over a result derived from an older snapshot.
+            // 1) Classify day segments off the main actor.
             progressLabel = "Updating classifications…"
             let contentByID = try await store.contentMap(for: daySegments.map(\.id))
-            var patches: [ActivityStore.ClassificationPatch] = []
-            for segment in daySegments where !segment.isIdle {
-                let result = SessionClassifier.classify(segment, contentText: contentByID[segment.id]?.text)
-                if segment.category != result.category
-                    || segment.sessionKind != result.kind
-                    || segment.topics != result.topics {
-                    patches.append(
-                        ActivityStore.ClassificationPatch(
-                            id: segment.id,
-                            category: result.category,
-                            sessionKind: result.kind,
-                            topics: result.topics
+            let patches = await Task.detached(priority: .utility) {
+                var resultPatches: [ActivityStore.ClassificationPatch] = []
+                for segment in daySegments where !segment.isIdle {
+                    if Task.isCancelled { break }
+                    let result = SessionClassifier.classify(segment, contentText: contentByID[segment.id]?.text)
+                    if segment.category != result.category
+                        || segment.sessionKind != result.kind
+                        || segment.topics != result.topics {
+                        resultPatches.append(
+                            ActivityStore.ClassificationPatch(
+                                id: segment.id,
+                                category: result.category,
+                                sessionKind: result.kind,
+                                topics: result.topics
+                            )
                         )
-                    )
+                    }
                 }
-            }
+                return resultPatches
+            }.value
+            try Task.checkCancellation()
             try await store.applyClassificationPatches(patches, expectedRevisions: revisions)
 
-            // 2) Capture content for eligible browser segments. Local analysis
-            // and automatic fetching stay separate: `.localOnly` never fetches,
-            // and `.automatic` re-checks the preference between requests so
-            // turning capture off stops the batch promptly.
-            if mode == .full || (mode == .automatic && autoCaptureEnabled) {
+            // 2) Capture content for eligible browser segments.
+            if mode == .full || (mode == .automatic && autoCaptureEnabled && !isTrackingPaused) {
                 progressLabel = "Capturing page content…"
                 let candidates = daySegments.filter {
                     Self.shouldCapture($0, mode: mode, minimumDuration: minimumCaptureDuration)
                 }
-                // Prefer longer sessions first; limit per cycle.
                 let batch = candidates.sorted { $0.duration > $1.duration }.prefix(mode == .full ? 25 : 6)
                 for candidate in batch {
                     try Task.checkCancellation()
-                    if mode == .automatic && !autoCaptureEnabled { break }
-                    // Earlier requests suspend the cycle. The queued row may
-                    // since have been deleted, edited, or captured elsewhere.
+                    if mode == .automatic && (!autoCaptureEnabled || isTrackingPaused) { break }
                     guard let segment = try await Self.prepareCapture(
                         id: candidate.id, mode: mode,
                         minimumDuration: minimumCaptureDuration, store: store
                     ) else { continue }
-                    // The preference can change during the store actor hop too.
-                    guard !Task.isCancelled, mode != .automatic || autoCaptureEnabled else {
+                    guard !Task.isCancelled, mode != .automatic || (autoCaptureEnabled && !isTrackingPaused) else {
                         try await Self.restoreCaptureStatus(for: segment, store: store)
                         break
                     }
@@ -198,19 +246,21 @@ final class IntelligenceService {
                 }
             }
 
-            // 3) Build insights for the day.
+            // 3) Build insights for the day off the main actor.
             try Task.checkCancellation()
             progressLabel = "Generating insights…"
             let refreshed = try await store.segments(from: dayStart, to: dayEnd)
             let contentMap = try await store.contentMap(for: refreshed.map(\.id))
-            let analysis = InsightEngine.analyze(
-                dayStart: dayStart,
-                dayEnd: dayEnd,
-                segments: refreshed,
-                contentBySegment: contentMap
-            )
+            let analysis = await Task.detached(priority: .utility) {
+                InsightEngine.analyze(
+                    dayStart: dayStart,
+                    dayEnd: dayEnd,
+                    segments: refreshed,
+                    contentBySegment: contentMap
+                )
+            }.value
+            try Task.checkCancellation()
 
-            // Replace auto-generated insights for the day; keep user-pinned/completed.
             try await store.replaceGeneratedInsights(dayStart: dayStart, with: analysis.insights)
 
             let artifacts = Array(
@@ -221,12 +271,23 @@ final class IntelligenceService {
             self.report = analysis.report
             self.insights = try await store.insights(on: dayStart)
             self.recentArtifacts = artifacts
-            self.reportsByDay[dayStart] = analysis.report
-            self.artifactsByDay[dayStart] = artifacts
+            storeCachedDay(dayStart, report: analysis.report, artifacts: artifacts)
         } catch is CancellationError {
             // A cancelled view/background task is not an analysis failure.
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    private func storeCachedDay(_ dayStart: Date, report: IntelligenceReport, artifacts: [ContentArtifact]) {
+        reportsByDay[dayStart] = report
+        artifactsByDay[dayStart] = artifacts
+        cacheOrder.removeAll { $0 == dayStart }
+        cacheOrder.append(dayStart)
+        while cacheOrder.count > Self.maxCachedDays {
+            let evicted = cacheOrder.removeFirst()
+            reportsByDay.removeValue(forKey: evicted)
+            artifactsByDay.removeValue(forKey: evicted)
         }
     }
 
@@ -260,8 +321,6 @@ final class IntelligenceService {
         try store.setContentStatus(id: captured.id, status: status)
     }
 
-    /// Validation, result patch, and artifact insertion share a single store
-    /// actor turn. Deletion cannot slip between them and leave orphaned text.
     private static func persistCapture(
         _ artifact: ContentArtifact, for captured: ActivitySegment, store: isolated ActivityStore
     ) throws {

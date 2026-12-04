@@ -6,11 +6,14 @@ struct TagsView: View {
     @State private var selectedTag: String?
 
     var body: some View {
+        @Bindable var appState = appState
+
         VStack(spacing: 0) {
             HStack {
                 Text("Tags")
                     .font(.largeTitle.weight(.semibold))
                 Spacer()
+                DayPickerBar(day: $appState.selectedDay) { appState.selectDay($0) }
             }
             .padding(20)
 
@@ -85,7 +88,11 @@ struct TagsView: View {
                     )
                 } else {
                     List(matches) { segment in
-                        TimelineRow(segment: segment)
+                        TimelineRow(
+                            segment: segment,
+                            dayStart: appState.analytics?.dayStart ?? .distantPast,
+                            dayEnd: appState.analytics?.dayEnd ?? .distantFuture
+                        )
                     }
                     .listStyle(.inset)
                 }

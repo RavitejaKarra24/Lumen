@@ -56,7 +56,7 @@ struct WebsitesView: View {
                                     Text(site.domain)
                                         .font(.body.weight(.semibold))
                                         .textSelection(.enabled)
-                                    Text("\(site.visitCount) visit\(site.visitCount == 1 ? "" : "s")")
+                                    Text(site.visitsLabel)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

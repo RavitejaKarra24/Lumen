@@ -47,17 +47,23 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
 @MainActor
 @Observable
 final class AppState {
-    let recorder = ActivityRecorder()
+    let recorder: ActivityRecorder
     let permissions = PermissionManager()
-    let store = ActivityStore.shared
-    let intelligence = IntelligenceService()
-    let behaviour = BehaviourEngine()
+    let store: ActivityStore
+    let intelligence: IntelligenceService
+    let behaviour: BehaviourEngine
     let loginItem = LoginItemController()
     let noteDrafts = NoteDrafts()
-    let backups = BackupController()
+    let backups: BackupController
 
     var selectedSidebar: SidebarItem = .today
-    var selectedDay: Date = .now
+    /// Normalized to start-of-day so day picker arithmetic never gets tripped
+    /// up by the launch time-of-day.
+    var selectedDay: Date = Calendar.current.startOfDay(for: .now)
+    /// True while the user is viewing today; automatically rolls `selectedDay`
+    /// forward when the calendar day crosses midnight.
+    private(set) var followsToday = true
+    var isDashboardVisible = false
     var analytics: DayAnalytics?
     private(set) var analyticsRevision = 0
     var tagDefinitions: [TagDefinition] = []
@@ -65,30 +71,31 @@ final class AppState {
     var insights: [InsightRecord] = []
     var isRefreshing = false
     var statusMessage: String?
-    var showOnboarding: Bool = !UserDefaults.standard.bool(forKey: "didCompleteOnboarding")
+    var showOnboarding: Bool
     var didBootstrap = false
+    /// Persisted so Pause Tracking survives relaunch and pauses automatic capture.
+    private(set) var isTrackingPaused: Bool
 
     var idleThresholdMinutes: Double {
         didSet {
-            UserDefaults.standard.set(idleThresholdMinutes, forKey: "idleThresholdMinutes")
+            defaults.set(idleThresholdMinutes, forKey: "idleThresholdMinutes")
             recorder.updateIdleThreshold(idleThresholdMinutes * 60)
         }
     }
 
-    /// Show the current app or site as text next to the menu bar icon. Off by
-    /// default: the title changes on every app switch and shuffles the menu bar.
     var showMenuBarTitle: Bool {
-        didSet { UserDefaults.standard.set(showMenuBarTitle, forKey: "showMenuBarTitle") }
+        didSet { defaults.set(showMenuBarTitle, forKey: "showMenuBarTitle") }
     }
 
     /// Days of raw activity to keep. 0 keeps everything.
     var retentionDays: Int {
         didSet {
-            UserDefaults.standard.set(retentionDays, forKey: "retentionDays")
+            defaults.set(retentionDays, forKey: "retentionDays")
             applyRetentionPolicy()
         }
     }
 
+    @ObservationIgnored private let defaults: UserDefaults
     private var refreshTask: Task<Void, Never>?
     private var analyticsRefreshTask: Task<Void, Never>?
     private var statusClearTask: Task<Void, Never>?
@@ -96,14 +103,36 @@ final class AppState {
     private var isApplyingRetention = false
     private var surfacedPersistenceError: String?
     private var surfacedRecorderError: String?
+    @ObservationIgnored private var dayChangeObserver: NSObjectProtocol?
 
-    init() {
-        let stored = UserDefaults.standard.object(forKey: "idleThresholdMinutes") as? Double
-        idleThresholdMinutes = stored ?? 2
-        showMenuBarTitle = UserDefaults.standard.bool(forKey: "showMenuBarTitle")
-        retentionDays = (UserDefaults.standard.object(forKey: "retentionDays") as? Int) ?? 0
+    init(store: ActivityStore = .shared, defaults: UserDefaults = .standard) {
+        self.store = store
+        self.defaults = defaults
+        self.recorder = ActivityRecorder(store: store)
+        self.intelligence = IntelligenceService(store: store, defaults: defaults)
+        self.behaviour = BehaviourEngine(store: store, defaults: defaults)
+        self.backups = BackupController(defaults: defaults, store: store)
+
+        let storedIdle = defaults.object(forKey: "idleThresholdMinutes") as? Double
+        idleThresholdMinutes = storedIdle ?? 2
+        showMenuBarTitle = defaults.bool(forKey: "showMenuBarTitle")
+        retentionDays = (defaults.object(forKey: "retentionDays") as? Int) ?? 0
+        showOnboarding = !defaults.bool(forKey: "didCompleteOnboarding")
+        isTrackingPaused = defaults.bool(forKey: "trackingPaused")
+
+        intelligence.setTrackingPaused(isTrackingPaused)
+        intelligence.shouldSkipAutomaticCycle = { [weak self] in
+            guard let self else { return true }
+            return self.isTrackingPaused || self.recorder.isCurrentlyIdle || self.recorder.isSuspended
+        }
+        behaviour.shouldSkipBackgroundEvaluation = { [weak self] in
+            guard let self else { return true }
+            return self.isTrackingPaused || self.recorder.isCurrentlyIdle || self.recorder.isSuspended
+        }
     }
 
+    /// App-level bootstrap called from `NSApplicationDelegate.applicationDidFinishLaunching`
+    /// so tracking, retention, and backups run even if the dashboard window stays closed.
     func bootstrap() {
         guard !didBootstrap else {
             refreshAnalytics()
@@ -113,50 +142,76 @@ final class AppState {
         recorder.updateIdleThreshold(idleThresholdMinutes * 60)
         permissions.refresh()
         loginItem.refresh()
-        if permissions.hasAccessibility || !showOnboarding {
-            // Start even without AX (still tracks apps); URLs need AX.
-            recorder.start()
+        installDayChangeObserver()
+
+        // Defer all recording, network capture, notifications, and backups
+        // until the user finishes onboarding and confirms their privacy choices.
+        if !showOnboarding {
+            startBackgroundServices(requestNotificationAuthorization: true)
+        } else {
+            refreshAnalytics()
         }
-        refreshAnalytics()
-        intelligence.start()
-        behaviour.start()
-        startPeriodicRefresh()
-        backups.start()
-        // didSet does not fire for values loaded during init, so retention is
-        // applied explicitly here and then kept on a daily schedule.
-        applyRetentionPolicy()
     }
 
     func completeOnboarding() {
-        UserDefaults.standard.set(true, forKey: "didCompleteOnboarding")
+        defaults.set(true, forKey: "didCompleteOnboarding")
         showOnboarding = false
         permissions.refresh()
-        recorder.start()
-        intelligence.start()
-        behaviour.start()
+        startBackgroundServices(requestNotificationAuthorization: true)
         refreshAnalytics()
     }
 
+    private func startBackgroundServices(requestNotificationAuthorization: Bool) {
+        if !isTrackingPaused {
+            recorder.start()
+        }
+        intelligence.setTrackingPaused(isTrackingPaused)
+        intelligence.start()
+        behaviour.start(requestNotificationAuthorization: requestNotificationAuthorization)
+        backups.start()
+        startPeriodicRefresh()
+        refreshAnalytics()
+        applyRetentionPolicy()
+    }
+
     func startRecordingIfPossible() {
+        isTrackingPaused = false
+        defaults.set(false, forKey: "trackingPaused")
+        intelligence.setTrackingPaused(false)
         permissions.refresh()
         recorder.start()
         refreshAnalytics()
     }
 
     func stopRecording() {
+        isTrackingPaused = true
+        defaults.set(true, forKey: "trackingPaused")
+        intelligence.setTrackingPaused(true)
         recorder.stop()
     }
 
-    /// - Parameter showsProgress: background ticks pass `false` so the spinner
-    ///   does not flash every few seconds while the user is reading.
+    /// Stops all timers, observers, and background loops before termination.
+    func shutdownServices() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        analyticsRefreshTask?.cancel()
+        analyticsRefreshTask = nil
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+            self.dayChangeObserver = nil
+        }
+        recorder.stopSynchronously()
+        intelligence.stop()
+        behaviour.stop()
+        backups.stop()
+    }
+
     func refreshAnalytics(showsProgress: Bool = true) {
         analyticsRefreshTask?.cancel()
         if showsProgress { isRefreshing = true }
         let day = selectedDay
         analyticsRefreshTask = Task {
             do {
-                // The store analyses the day on its own actor, so only the finished
-                // result crosses back to the main thread.
                 let result = try await store.analytics(for: day)
                 let tags = try await store.allTags()
                 let snaps = try await store.allSnapshots()
@@ -183,8 +238,6 @@ final class AppState {
         }
     }
 
-    /// Saves are batched and retried in the background; when the store reports a
-    /// problem the user hears about it here instead of losing data silently.
     private func surfacePersistenceHealth() {
         if let error = recorder.lastError {
             if surfacedRecorderError != error {
@@ -202,18 +255,49 @@ final class AppState {
             }
             guard error != surfacedPersistenceError else { return }
             surfacedPersistenceError = error
-            setStatus("Data may not be saved — \(error)")
+            if health.failedFileNames.isEmpty {
+                setStatus(error)
+            } else {
+                setStatus("Data may not be saved — \(error)")
+            }
         }
     }
 
-    func selectDay(_ date: Date) {
-        selectedDay = date
+    func selectDay(_ date: Date, calendar: Calendar = .current, now: Date = .now) {
+        let normalized = calendar.startOfDay(for: date)
+        let todayStart = calendar.startOfDay(for: now)
+        let clamped = min(normalized, todayStart)
+        selectedDay = clamped
+        followsToday = calendar.isDate(clamped, inSameDayAs: todayStart)
         refreshAnalytics()
     }
 
-    /// - Parameter mode: `.automatic` respects the capture setting; `.localOnly`
-    ///   never fetches; `.full` is an explicit fetch/retry action and may fetch
-    ///   even with auto-capture off.
+    /// Advances `selectedDay` when the user is following today and the calendar
+    /// day rolls over midnight.
+    func rolloverDayIfNeeded(calendar: Calendar = .current, now: Date = .now) {
+        guard followsToday else { return }
+        let todayStart = calendar.startOfDay(for: now)
+        if !calendar.isDate(selectedDay, inSameDayAs: todayStart) {
+            selectedDay = todayStart
+            refreshAnalytics(showsProgress: false)
+        }
+    }
+
+    private func installDayChangeObserver() {
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+        }
+        dayChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rolloverDayIfNeeded()
+            }
+        }
+    }
+
     func runIntelligence(for day: Date? = nil, mode: IntelligenceRunMode = .automatic) async {
         let target = day ?? selectedDay
         await intelligence.runNow(for: target, mode: mode)
@@ -236,28 +320,40 @@ final class AppState {
 
     func toggleInsightCompleted(_ insight: InsightRecord) {
         Task {
-            var updated = insight
-            updated.isCompleted.toggle()
-            updated.updatedAt = .now
-            try? await store.upsertInsight(updated)
-            insights = (try? await store.insights(on: selectedDay)) ?? insights
+            do {
+                var updated = insight
+                updated.isCompleted.toggle()
+                updated.updatedAt = .now
+                try await store.upsertInsight(updated)
+                insights = try await store.insights(on: selectedDay)
+            } catch {
+                setStatus("Could not update insight: \(error.localizedDescription)")
+            }
         }
     }
 
     func toggleInsightPinned(_ insight: InsightRecord) {
         Task {
-            var updated = insight
-            updated.isPinned.toggle()
-            updated.updatedAt = .now
-            try? await store.upsertInsight(updated)
-            insights = (try? await store.insights(on: selectedDay)) ?? insights
+            do {
+                var updated = insight
+                updated.isPinned.toggle()
+                updated.updatedAt = .now
+                try await store.upsertInsight(updated)
+                insights = try await store.insights(on: selectedDay)
+            } catch {
+                setStatus("Could not update insight: \(error.localizedDescription)")
+            }
         }
     }
 
     func deleteInsight(_ insight: InsightRecord) {
         Task {
-            try? await store.deleteInsight(id: insight.id)
-            insights = (try? await store.insights(on: selectedDay)) ?? insights
+            do {
+                try await store.deleteInsight(id: insight.id)
+                insights = try await store.insights(on: selectedDay)
+            } catch {
+                setStatus("Could not delete insight: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -265,11 +361,20 @@ final class AppState {
         try? await store.content(for: segmentID)
     }
 
+    /// Generates and persists a daily snapshot. Refuses to overwrite a non-empty
+    /// saved report with an empty regeneration (for example after retention has
+    /// removed raw sessions and the user triggers ⌘⇧R).
     @discardableResult
     func generateReport(for day: Date? = nil) async -> DailySnapshot? {
         let targetDay = day ?? selectedDay
         do {
             let reportAnalytics = try await store.analytics(for: targetDay)
+            if reportAnalytics.segments.isEmpty,
+               let existing = try await store.snapshot(on: reportAnalytics.dayStart),
+               existing.activeSeconds > 0 || !existing.markdown.isEmpty {
+                setStatus("Saved report preserved — raw sessions for this day are no longer present.")
+                return existing
+            }
             let behaviourSnapshot = Calendar.current.isDateInToday(reportAnalytics.dayStart)
                 ? behaviour.snapshot
                 : nil
@@ -297,12 +402,19 @@ final class AppState {
     }
 
     /// Exports the report for the selected day, regenerated from raw activity.
-    /// A saved snapshot can be exported verbatim with `exportSavedReport`.
     func exportReportToDownloads(format: ExportFormat = .markdown) {
         let targetDay = selectedDay
         Task {
             do {
                 let analytics = try await store.analytics(for: targetDay)
+                if analytics.segments.isEmpty {
+                    if format == .markdown, let existing = try await store.snapshot(on: analytics.dayStart) {
+                        exportSavedReport(existing, format: .markdown)
+                        return
+                    }
+                    setStatus("No raw sessions for this day to export.")
+                    return
+                }
                 let behaviourSnapshot = Calendar.current.isDateInToday(analytics.dayStart)
                     ? behaviour.snapshot
                     : nil
@@ -314,9 +426,7 @@ final class AppState {
                     body = ReportGenerator.csv(for: analytics)
                 }
 
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyy-MM-dd"
-                let filename = "lumen-\(formatter.string(from: analytics.dayStart)).\(format.fileExtension)"
+                let filename = "lumen-\(Self.isoDayString(analytics.dayStart)).\(format.fileExtension)"
                 let url = try writeExport(body, filename: filename)
                 NSWorkspace.shared.activateFileViewerSelecting([url])
                 setStatus("Exported \(url.lastPathComponent)")
@@ -326,23 +436,17 @@ final class AppState {
         }
     }
 
-    /// Exports the stored Markdown of a saved report exactly as it was
-    /// generated. Used from History: after retention removes raw sessions, a
-    /// regenerated export would be empty or materially different.
+    /// Exports the stored Markdown of a saved report verbatim.
     func exportSavedReport(_ snapshot: DailySnapshot, format: ExportFormat = .markdown) {
         Task {
             do {
                 switch format {
                 case .markdown:
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "yyyy-MM-dd"
-                    let filename = "lumen-saved-\(formatter.string(from: snapshot.dayStart)).md"
+                    let filename = "lumen-saved-\(Self.isoDayString(snapshot.dayStart)).md"
                     let url = try writeExport(snapshot.markdown, filename: filename)
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                     setStatus("Exported \(url.lastPathComponent)")
                 case .csv:
-                    // CSV rows come from raw sessions; once retention has pruned
-                    // them there is nothing faithful to serialize.
                     setStatus("CSV is unavailable for this day — its raw sessions are gone. Export the saved Markdown instead.")
                 }
             } catch {
@@ -351,7 +455,11 @@ final class AppState {
         }
     }
 
-    /// Writes beside previous exports without silently replacing them.
+    private static func isoDayString(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+    }
+
     private func writeExport(_ body: String, filename: String) throws -> URL {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -377,8 +485,6 @@ final class AppState {
     func addTag(_ tag: String, to segmentID: UUID) {
         Task {
             do {
-                // Atomic store operation: the tag lands on the live row, and a
-                // concurrent analysis write cannot resurrect a stale tag list.
                 try await store.addTag(tag, to: segmentID)
                 refreshAnalytics()
             } catch {
@@ -398,7 +504,6 @@ final class AppState {
         }
     }
 
-    /// Returns false when the save failed so callers can keep the draft.
     @discardableResult
     func setNotes(_ notes: String, for segmentID: UUID) async -> Bool {
         do {
@@ -412,9 +517,13 @@ final class AppState {
     }
 
     func revealDataFolder() {
-        let directory = ActivityStore.defaultDirectory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        NSWorkspace.shared.activateFileViewerSelecting([directory])
+        let directory = store.directory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            NSWorkspace.shared.activateFileViewerSelecting([directory])
+        } catch {
+            setStatus("Could not open data folder: \(error.localizedDescription)")
+        }
     }
 
     func createTagDefinition(name: String, colorHex: String = "#5B8DEF") {
@@ -440,9 +549,11 @@ final class AppState {
         }
     }
 
+    func previewRetentionImpact(olderThan days: Int) async -> ActivityStore.RetentionImpact? {
+        try? await store.retentionImpact(olderThan: days)
+    }
+
     var menuBarTitle: String {
-        // A running focus session is worth the menu bar space unconditionally —
-        // a live countdown is the reason to look up there.
         if behaviour.activeFocusSession != nil {
             return DurationFormat.clock(behaviour.focusRemainingSeconds)
         }
@@ -454,7 +565,7 @@ final class AppState {
             return "Idle"
         }
         if let snap = recorder.currentSnapshot {
-            if let url = snap.urlString, let host = CategoryClassifier.domain(from: url) {
+            if !snap.isPrivate, let url = snap.urlString, let host = CategoryClassifier.domain(from: url) {
                 return short(host)
             }
             return short(snap.appName)
@@ -478,8 +589,6 @@ final class AppState {
         return String(text.prefix(16)) + "…"
     }
 
-    /// Shows a transient message in the header and clears it on its own, so a
-    /// stale "Report generated" does not sit there for the rest of the session.
     func setStatus(_ message: String?) {
         statusMessage = message
         statusClearTask?.cancel()
@@ -496,15 +605,18 @@ final class AppState {
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
-                guard !Task.isCancelled else { return }
-                // The behaviour engine runs its own loop; refreshing it here too
-                // ran the whole history through the analyser twice as often.
-                self?.permissions.refresh()
-                self?.refreshAnalytics(showsProgress: false)
-                // Retention runs once per calendar day (and after wake, since
-                // the timer keeps firing) without touching Settings.
-                if self?.retentionDue() == true {
-                    self?.applyRetentionPolicy()
+                guard !Task.isCancelled, let self else { return }
+                self.permissions.refresh()
+                self.rolloverDayIfNeeded()
+                // Only refresh dashboard analytics periodically when the window
+                // is open and showing today (or while active).
+                if self.isDashboardVisible && self.followsToday && !self.isTrackingPaused {
+                    self.refreshAnalytics(showsProgress: false)
+                } else {
+                    self.surfacePersistenceHealth()
+                }
+                if self.retentionDue() {
+                    self.applyRetentionPolicy()
                 }
             }
         }
@@ -523,11 +635,10 @@ final class AppState {
             defer { isApplyingRetention = false }
             do {
                 let removed = try await store.pruneSegments(olderThan: days)
-                // A failed run must remain due, and a policy changed during
-                // this await still needs its own run on the next tick.
                 if retentionDays == days { lastRetentionRunAt = .now }
                 else { lastRetentionRunAt = nil }
                 if removed > 0 {
+                    intelligence.invalidateCache()
                     refreshAnalytics(showsProgress: false)
                 }
             } catch {
@@ -545,7 +656,7 @@ final class AppState {
                 for topic in insight.topics {
                     try await store.muteTopic(topic)
                 }
-                insights = (try? await store.insights(on: selectedDay)) ?? insights
+                insights = try await store.insights(on: selectedDay)
                 setStatus("Muted “\(insight.title)” — it will not regenerate. Reset in Settings.")
             } catch {
                 setStatus(error.localizedDescription)
@@ -556,7 +667,7 @@ final class AppState {
     func resetMutedTopics() async {
         do {
             try await store.unmuteAllTopics()
-            insights = (try? await store.insights(on: selectedDay)) ?? insights
+            insights = try await store.insights(on: selectedDay)
             setStatus("Muted topics reset")
         } catch {
             setStatus(error.localizedDescription)
@@ -566,7 +677,7 @@ final class AppState {
     func resetDismissedInsights() async {
         do {
             try await store.resetDismissedInsights()
-            insights = (try? await store.insights(on: selectedDay)) ?? insights
+            insights = try await store.insights(on: selectedDay)
             setStatus("Dismissed insights restored; run intelligence to regenerate them")
         } catch {
             setStatus(error.localizedDescription)

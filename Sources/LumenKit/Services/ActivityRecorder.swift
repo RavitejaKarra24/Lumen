@@ -6,6 +6,7 @@ import Foundation
 @Observable
 final class ActivityRecorder {
     private(set) var isRunning = false
+    private(set) var isSuspended = false
     private(set) var currentSnapshot: BrowserInspector.Snapshot?
     private(set) var isCurrentlyIdle = false
     private(set) var lastTickAt: Date?
@@ -30,6 +31,7 @@ final class ActivityRecorder {
     private let inspector = BrowserInspector()
     private var idleDetector = IdleDetector(threshold: 120)
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
 
     init(store: ActivityStore = .shared) {
         self.store = store
@@ -38,10 +40,43 @@ final class ActivityRecorder {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        isSuspended = false
         recordingSince = .now
         idleDetector = IdleDetector(threshold: idleThreshold)
-        installWorkspaceObservers()
+        installSystemObservers()
+        startTimer()
         tick()
+    }
+
+    /// Stops polling immediately so rapid Pause -> Resume cannot race, then
+    /// closes the open segment asynchronously.
+    func stop() {
+        stopSynchronously()
+        Task { await closeAfterPendingTransition(at: .now, flush: false) }
+    }
+
+    func stopAndClose() async {
+        stopSynchronously()
+        await closeAfterPendingTransition(at: .now, flush: true)
+    }
+
+    /// Synchronously halts timers and observers without awaiting async I/O.
+    /// Used by `applicationWillTerminate` before its final store close/flush.
+    func stopSynchronously() {
+        isRunning = false
+        isSuspended = false
+        timer?.invalidate()
+        timer = nil
+        removeSystemObservers()
+    }
+
+    func updateIdleThreshold(_ value: TimeInterval) {
+        idleThreshold = value
+        idleDetector = IdleDetector(threshold: value)
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick()
@@ -51,46 +86,61 @@ final class ActivityRecorder {
         self.timer = timer
     }
 
-    func stop() {
-        Task { await stopAndClose() }
-    }
-
-    func stopAndClose() async {
-        isRunning = false
+    private func suspendForSystemEvent() {
+        guard isRunning, !isSuspended else { return }
+        isSuspended = true
         timer?.invalidate()
         timer = nil
-        removeWorkspaceObservers()
-        let pending = transitionTask
-        await pending?.value
-        await closeOpenSegment(at: .now)
+        Task { [weak self] in
+            await self?.closeAfterPendingTransition(at: .now, flush: true)
+        }
     }
 
-    func updateIdleThreshold(_ value: TimeInterval) {
-        idleThreshold = value
-        idleDetector = IdleDetector(threshold: value)
+    private func resumeFromSystemEvent() {
+        guard isRunning, isSuspended else { return }
+        isSuspended = false
+        recordingSince = .now
+        startTimer()
+        tick()
     }
 
     // MARK: - Tick
 
     private func tick() {
-        guard isRunning, transitionTask == nil else { return }
+        guard isRunning, !isSuspended, transitionTask == nil else { return }
         lastTickAt = .now
 
         secondsIdle = idleDetector.secondsIdle()
         let idle = secondsIdle >= idleThreshold
         isCurrentlyIdle = idle
 
-        let snapshot = inspector.captureFrontmost()
-        currentSnapshot = snapshot
-
         let now = Date.now
-        // When input is idle, this is when the user actually stopped working —
-        // not the polling heartbeat, which only proves the recorder was running.
         let lastInputAt = now.addingTimeInterval(-secondsIdle)
+        // Skip Accessibility IPC completely when idle. When active, identify
+        // the frontmost PID on MainActor and run all AX / Mozilla I/O off-main.
+        let frontmost = idle ? nil : BrowserInspector.currentFrontmostApp()
+        let inspector = self.inspector
+
         transitionTask = Task { [weak self] in
             guard let self else { return }
             defer { self.transitionTask = nil }
             do {
+                let snapshot: BrowserInspector.Snapshot?
+                if !idle, let frontmost {
+                    snapshot = await Task.detached(priority: .userInitiated) {
+                        inspector.capture(frontmost: frontmost)
+                    }.value
+                } else {
+                    snapshot = nil
+                }
+
+                // Re-check lifecycle after the off-main AX hop: do not write
+                // new observations if paused, suspended, or sleeping.
+                guard self.isRunning, !self.isSuspended else { return }
+                if let snapshot {
+                    self.currentSnapshot = snapshot
+                }
+
                 try await self.store.loadIfNeeded()
                 let open = try await self.store.openSegment()
                 if idle {
@@ -106,18 +156,13 @@ final class ActivityRecorder {
                     try await self.handleActive(snapshot: snapshot, now: now, lastInputAt: lastInputAt, open: open)
                 }
                 self.openSegmentID = try await self.store.openSegment()?.id
-                lastError = nil
+                self.lastError = nil
             } catch {
-                lastError = error.localizedDescription
+                self.lastError = error.localizedDescription
             }
         }
     }
 
-    /// Where an active segment must end once input has gone idle: at the moment
-    /// input actually stopped, never before the segment began, never after now.
-    /// The pre-threshold heartbeat (crash-recovery metadata only) deliberately
-    /// does not participate — treating a polling observation as activity used to
-    /// credit up to a whole threshold of inactivity as work.
     nonisolated static func idleCloseStart(openStart: Date, idleSince: Date, now: Date) -> Date {
         max(openStart, min(idleSince, now))
     }
@@ -132,8 +177,6 @@ final class ActivityRecorder {
         observationInterval: TimeInterval,
         store: isolated ActivityStore
     ) throws {
-        // Input age can include time before launch, a manual pause, or sleep.
-        // That time is not ours to record or to remove from historical rows.
         let idleStart = max(min(recordingSince, now), min(idleSince, now))
         if let open = try store.openSegment() {
             if open.isIdle {
@@ -146,9 +189,6 @@ final class ActivityRecorder {
             try store.closeSegment(id: open.id, at: closeAt, minimumDuration: minimumDuration)
         }
 
-        // Several app transitions can happen without input. Reconcile every
-        // overlapping active row, not just the latest one. The idle row begins
-        // at the same boundary, even if the latest active row began later.
         try store.trimLastClosedSegment(to: idleStart)
         try store.insert(ActivitySegment(
             startAt: idleStart,
@@ -168,7 +208,7 @@ final class ActivityRecorder {
         lastInputAt: Date,
         open: ActivitySegment?
     ) async throws {
-        let domain = CategoryClassifier.domain(from: snapshot.urlString)
+        let domain = snapshot.isPrivate ? nil : CategoryClassifier.domain(from: snapshot.urlString)
         let baseCategory = CategoryClassifier.classify(
             bundleIdentifier: snapshot.bundleIdentifier,
             appName: snapshot.appName,
@@ -177,9 +217,6 @@ final class ActivityRecorder {
 
         if let open {
             if open.isIdle {
-                // The user resumed input at `lastInputAt`; close the idle row and
-                // start this segment there instead of at the polling tick, so the
-                // tail of the break is not billed as work.
                 let resumeAt = max(open.startAt, min(lastInputAt, now))
                 try await store.closeSegment(id: open.id, at: resumeAt, minimumDuration: minimumSegmentDuration)
                 try await insertSegment(snapshot: snapshot, domain: domain, baseCategory: baseCategory, startAt: resumeAt)
@@ -209,19 +246,24 @@ final class ActivityRecorder {
     ) throws {
         guard var current = try store.segment(id: id), current.isOpen, !current.isIdle else { return }
         let heartbeatDue = now.timeIntervalSince(current.lastObservedAt ?? current.startAt) >= observationInterval
-        guard current.windowTitle != snapshot.windowTitle || current.urlString != snapshot.urlString else {
+        let effectiveTitle = snapshot.isPrivate ? "" : snapshot.windowTitle
+        let effectiveURL = snapshot.isPrivate ? nil : snapshot.urlString
+        guard current.windowTitle != effectiveTitle || current.urlString != effectiveURL else {
             if heartbeatDue { try store.updateObservation(id: id, at: now) }
             return
         }
-        current.windowTitle = snapshot.windowTitle
-        current.urlString = snapshot.urlString
-        current.domain = CategoryClassifier.domain(from: snapshot.urlString)
+        current.windowTitle = effectiveTitle
+        current.urlString = effectiveURL
+        current.domain = CategoryClassifier.domain(from: effectiveURL)
         if heartbeatDue { current.lastObservedAt = now }
         current.category = CategoryClassifier.classify(
             bundleIdentifier: snapshot.bundleIdentifier, appName: snapshot.appName, domain: current.domain
         )
         let artifact = try store.content(for: id)
-        let contentText = artifact?.status == .ready && artifact?.urlString == snapshot.urlString ? artifact?.text : nil
+        // Compare normalized URLs so fragment/UTM changes do not discard
+        // already-captured content and revert classification.
+        let urlsMatch = Self.normalizedTrackingURL(artifact?.urlString) == Self.normalizedTrackingURL(effectiveURL)
+        let contentText = artifact?.status == .ready && urlsMatch ? artifact?.text : nil
         let classified = SessionClassifier.classify(current, contentText: contentText, extractTopics: false)
         try store.applyRecordingTouch(
             id: id, windowTitle: current.windowTitle, urlString: current.urlString,
@@ -240,8 +282,8 @@ final class ActivityRecorder {
             startAt: startAt,
             appName: snapshot.appName,
             bundleIdentifier: snapshot.bundleIdentifier,
-            windowTitle: snapshot.windowTitle,
-            urlString: snapshot.urlString,
+            windowTitle: snapshot.isPrivate ? "" : snapshot.windowTitle,
+            urlString: snapshot.isPrivate ? nil : snapshot.urlString,
             domain: domain,
             isIdle: false,
             category: baseCategory
@@ -260,15 +302,23 @@ final class ActivityRecorder {
         if segment.bundleIdentifier != snapshot.bundleIdentifier {
             return false
         }
+        if snapshot.isPrivate {
+            return segment.urlString == nil && segment.windowTitle.isEmpty
+        }
         if CategoryClassifier.isBrowser(bundleIdentifier: snapshot.bundleIdentifier) {
-            return normalizedTrackingURL(segment.urlString) == normalizedTrackingURL(snapshot.urlString)
+            // If neither has a URL (e.g. missing AX or ambiguous tab), split on title.
+            if segment.urlString == nil && snapshot.urlString == nil {
+                return normalizedTitle(segment.windowTitle) == normalizedTitle(snapshot.windowTitle)
+            }
+            return Self.normalizedTrackingURL(segment.urlString) == Self.normalizedTrackingURL(snapshot.urlString)
         }
         return normalizedTitle(segment.windowTitle) == normalizedTitle(snapshot.windowTitle)
     }
 
-    private func normalizedTrackingURL(_ value: String?) -> String? {
+    nonisolated static func normalizedTrackingURL(_ value: String?) -> String? {
         guard let value, var components = URLComponents(string: value) else { return value }
         components.fragment = nil
+        components.host = components.host?.lowercased()
         components.queryItems = components.queryItems?
             .filter {
                 let name = $0.name.lowercased()
@@ -283,16 +333,19 @@ final class ActivityRecorder {
         title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func closeAfterPendingTransition(at date: Date) async {
+    private func closeAfterPendingTransition(at date: Date, flush: Bool) async {
         let pending = transitionTask
         await pending?.value
-        await closeOpenSegment(at: date)
+        await closeOpenSegment(at: date, flush: flush)
     }
 
-    private func closeOpenSegment(at date: Date) async {
+    private func closeOpenSegment(at date: Date, flush: Bool) async {
         do {
             if let open = try await store.openSegment() {
                 try await store.closeSegment(id: open.id, at: date, minimumDuration: minimumSegmentDuration)
+            }
+            if flush {
+                try await store.flush()
             }
             openSegmentID = nil
             lastError = nil
@@ -301,51 +354,77 @@ final class ActivityRecorder {
         }
     }
 
-    // MARK: - Workspace
+    // MARK: - Workspace & Screen Lock Observers
 
-    private func installWorkspaceObservers() {
-        removeWorkspaceObservers()
-        let center = NSWorkspace.shared.notificationCenter
-        let obs = center.addObserver(
+    private func installSystemObservers() {
+        removeSystemObservers()
+        let workspace = NSWorkspace.shared.notificationCenter
+
+        workspaceObservers.append(workspace.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.tick()
-            }
-        }
-        workspaceObservers.append(obs)
+            Task { @MainActor in self?.tick() }
+        })
 
-        let sleepObs = center.addObserver(
+        workspaceObservers.append(workspace.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                await self?.closeAfterPendingTransition(at: .now)
-            }
-        }
-        workspaceObservers.append(sleepObs)
+            Task { @MainActor in self?.suspendForSystemEvent() }
+        })
 
-        let wakeObs = center.addObserver(
+        workspaceObservers.append(workspace.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.recordingSince = .now
-                self?.tick()
-            }
-        }
-        workspaceObservers.append(wakeObs)
+            Task { @MainActor in self?.resumeFromSystemEvent() }
+        })
+
+        workspaceObservers.append(workspace.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.suspendForSystemEvent() }
+        })
+
+        workspaceObservers.append(workspace.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.resumeFromSystemEvent() }
+        })
+
+        let distributed = DistributedNotificationCenter.default()
+        distributedObservers.append(distributed.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.suspendForSystemEvent() }
+        })
+
+        distributedObservers.append(distributed.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.resumeFromSystemEvent() }
+        })
     }
 
-    private func removeWorkspaceObservers() {
-        let center = NSWorkspace.shared.notificationCenter
-        for obs in workspaceObservers {
-            center.removeObserver(obs)
-        }
+    private func removeSystemObservers() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { workspace.removeObserver(obs) }
         workspaceObservers.removeAll()
+
+        let distributed = DistributedNotificationCenter.default()
+        for obs in distributedObservers { distributed.removeObserver(obs) }
+        distributedObservers.removeAll()
     }
 }

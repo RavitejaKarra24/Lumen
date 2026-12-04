@@ -12,60 +12,159 @@ struct BrowserInspector: Sendable {
         var windowTitle: String
         var urlString: String?
         var pid: pid_t
+        var isPrivate: Bool = false
+    }
+
+    struct FrontmostApp: Sendable {
+        var pid: pid_t
+        var appName: String
+        var bundleIdentifier: String
+    }
+
+    private static let nonDomainFileExtensions: Set<String> = [
+        "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rb", "rs", "go", "java", "kt", "c", "cc", "cpp", "h", "hpp",
+        "m", "mm", "md", "txt", "json", "yaml", "yml", "toml", "xml", "plist", "csv", "tsv", "sql", "sh", "zsh", "bash",
+        "env", "lock", "log", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns", "pdf", "zip", "tar", "gz", "dmg",
+        "pkg", "app", "xcworkspace", "xcodeproj", "storyboard", "xib", "css", "scss", "less", "html", "htm",
+    ]
+
+    /// Captures the frontmost app on the main actor; heavy Accessibility IPC and
+    /// Firefox session decoding run asynchronously off the main thread.
+    @MainActor
+    static func currentFrontmostApp() -> FrontmostApp? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        return FrontmostApp(
+            pid: app.processIdentifier,
+            appName: app.localizedName ?? "Unknown",
+            bundleIdentifier: app.bundleIdentifier ?? "unknown"
+        )
     }
 
     func captureFrontmost() -> Snapshot? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let frontmost = FrontmostApp(
+            pid: app.processIdentifier,
+            appName: app.localizedName ?? "Unknown",
+            bundleIdentifier: app.bundleIdentifier ?? "unknown"
+        )
+        return capture(frontmost: frontmost)
+    }
+
+    /// Runs Accessibility inspection for an already-identified frontmost app.
+    /// Safe to execute on a background thread so slow/hung apps cannot stall the UI.
+    func capture(frontmost: FrontmostApp) -> Snapshot {
         guard AXIsProcessTrusted() else {
-            return captureWithoutAccessibility()
+            return Snapshot(
+                appName: frontmost.appName,
+                bundleIdentifier: frontmost.bundleIdentifier,
+                windowTitle: "",
+                urlString: nil,
+                pid: frontmost.pid,
+                isPrivate: false
+            )
         }
 
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        let pid = app.processIdentifier
-        let appName = app.localizedName ?? "Unknown"
-        let bundleID = app.bundleIdentifier ?? "unknown"
+        let axApp = AXUIElementCreateApplication(frontmost.pid)
+        // Bound cross-process AX IPC so an unresponsive app never blocks sampling.
+        AXUIElementSetMessagingTimeout(axApp, 0.25)
 
-        let axApp = AXUIElementCreateApplication(pid)
-        let windowTitle = focusedWindowTitle(axApp: axApp)
+        let focusedWindow = copyElement(axApp, kAXFocusedWindowAttribute as String)
+        let windowTitle = focusedWindow.flatMap { copyString($0, kAXTitleAttribute as String) }
             ?? firstWindowTitle(axApp: axApp)
-            ?? appName
+            ?? frontmost.appName
+
+        let isBrowser = CategoryClassifier.isBrowser(bundleIdentifier: frontmost.bundleIdentifier)
+        if isBrowser, Self.isPrivateBrowserWindow(
+            windowTitle: windowTitle,
+            windowElement: focusedWindow,
+            bundleIdentifier: frontmost.bundleIdentifier
+        ) {
+            // Keep app-level time only; never record private window titles or URLs.
+            return Snapshot(
+                appName: frontmost.appName,
+                bundleIdentifier: frontmost.bundleIdentifier,
+                windowTitle: "",
+                urlString: nil,
+                pid: frontmost.pid,
+                isPrivate: true
+            )
+        }
 
         var urlString: String?
-        if CategoryClassifier.isBrowser(bundleIdentifier: bundleID) {
-            // Firefox-family browser chrome is inconsistently exposed through AX.
-            // Prefer its session data so a tab switch cannot pair a stale title
-            // with a newly focused address bar URL.
-            urlString = mozillaSessionReader.activeURL(
-                bundleIdentifier: bundleID,
-                windowTitle: windowTitle
-            ) ?? extractBrowserURL(axApp: axApp, bundleID: bundleID, windowTitle: windowTitle)
+        if isBrowser {
+            if let focusedWindow {
+                urlString = extractFocusedWindowURL(window: focusedWindow, bundleID: frontmost.bundleIdentifier)
+            }
+            // Fall back to Firefox-family session data only when AX yielded no URL
+            // AND the session file has an exact title match (never a random recent tab).
+            if urlString == nil {
+                urlString = mozillaSessionReader.activeURL(
+                    bundleIdentifier: frontmost.bundleIdentifier,
+                    windowTitle: windowTitle
+                )
+            }
         }
 
         return Snapshot(
-            appName: appName,
-            bundleIdentifier: bundleID,
+            appName: frontmost.appName,
+            bundleIdentifier: frontmost.bundleIdentifier,
             windowTitle: windowTitle,
             urlString: urlString,
-            pid: pid
+            pid: frontmost.pid,
+            isPrivate: false
         )
+    }
+
+    // MARK: - Private-window detection
+
+    static func isPrivateWindowTitle(_ title: String, bundleIdentifier: String? = nil) -> Bool {
+        let lower = title.lowercased()
+        let markers = [
+            "private browsing",
+            "(private)",
+            "— private",
+            "- private",
+            "incognito",
+            "inprivate",
+        ]
+        if markers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Safari marks private windows with "Private" in the window title or AX description.
+        if bundleIdentifier == "com.apple.Safari" || bundleIdentifier == "com.apple.SafariTechnologyPreview" {
+            if lower == "private" || lower.hasPrefix("private —") || lower.hasPrefix("private -")
+                || lower.hasSuffix(" — private") || lower.hasSuffix(" - private") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isPrivateBrowserWindow(
+        windowTitle: String,
+        windowElement: AXUIElement?,
+        bundleIdentifier: String
+    ) -> Bool {
+        if isPrivateWindowTitle(windowTitle, bundleIdentifier: bundleIdentifier) {
+            return true
+        }
+        guard let windowElement else { return false }
+        let attrs = [
+            kAXDescriptionAttribute as String,
+            kAXHelpAttribute as String,
+            "AXIdentifier",
+            kAXSubroleAttribute as String,
+        ]
+        for attr in attrs {
+            if let value = copyStringStatic(windowElement, attr),
+               isPrivateWindowTitle(value, bundleIdentifier: bundleIdentifier) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Private
-
-    private func captureWithoutAccessibility() -> Snapshot? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        return Snapshot(
-            appName: app.localizedName ?? "Unknown",
-            bundleIdentifier: app.bundleIdentifier ?? "unknown",
-            windowTitle: "",
-            urlString: nil,
-            pid: app.processIdentifier
-        )
-    }
-
-    private func focusedWindowTitle(axApp: AXUIElement) -> String? {
-        guard let window = copyElement(axApp, kAXFocusedWindowAttribute as String) else { return nil }
-        return copyString(window, kAXTitleAttribute as String)
-    }
 
     private func firstWindowTitle(axApp: AXUIElement) -> String? {
         guard let windows = copyElements(axApp, kAXWindowsAttribute as String),
@@ -74,31 +173,15 @@ struct BrowserInspector: Sendable {
         return copyString(first, kAXTitleAttribute as String)
     }
 
-    private func extractBrowserURL(axApp: AXUIElement, bundleID: String, windowTitle: String) -> String? {
-        if let window = copyElement(axApp, kAXFocusedWindowAttribute as String) {
-            if let doc = copyString(window, kAXDocumentAttribute as String), looksLikeURL(doc) {
-                return normalizeURL(doc)
-            }
-            if let url = findAddressBarURL(in: window, bundleID: bundleID) {
-                return url
-            }
+    /// Inspects ONLY the focused window. Never steals URLs from background windows
+    /// or fabricates URLs from page titles.
+    private func extractFocusedWindowURL(window: AXUIElement, bundleID: String) -> String? {
+        if let doc = copyString(window, kAXDocumentAttribute as String), Self.looksLikeWebURL(doc) {
+            return Self.normalizeWebURL(doc)
         }
-
-        if let windows = copyElements(axApp, kAXWindowsAttribute as String) {
-            for window in windows.prefix(4) {
-                if let doc = copyString(window, kAXDocumentAttribute as String), looksLikeURL(doc) {
-                    return normalizeURL(doc)
-                }
-                if let url = findAddressBarURL(in: window, bundleID: bundleID) {
-                    return url
-                }
-            }
+        if let url = findAddressBarURL(in: window, bundleID: bundleID) {
+            return url
         }
-
-        if let inferred = inferURLFromTitle(windowTitle) {
-            return inferred
-        }
-
         return nil
     }
 
@@ -117,27 +200,30 @@ struct BrowserInspector: Sendable {
             let description = copyString(current, kAXDescriptionAttribute as String) ?? ""
             let identifier = copyString(current, "AXIdentifier") ?? ""
 
+            // Avoid descending into the web content viewport: page links and inputs
+            // inside AXWebArea are never the browser address bar.
+            if role == "AXWebArea" { continue }
+
             let haystack = [title, description, identifier, subrole].joined(separator: " ").lowercased()
             let isTextish = role == (kAXTextFieldRole as String)
                 || role == (kAXComboBoxRole as String)
                 || subrole.lowercased().contains("search")
-                || role.lowercased().contains("text")
 
             if isTextish {
                 let matched = keywords.contains { haystack.contains($0) }
                     || haystack.contains("address")
                     || haystack.contains("url")
                     || haystack.contains("location")
-                if matched || keywords.isEmpty {
+                if matched {
                     if let value = copyString(current, kAXValueAttribute as String),
-                       looksLikeURL(value) {
-                        return normalizeURL(value)
+                       Self.looksLikeWebURL(value) {
+                        return Self.normalizeWebURL(value)
+                    }
+                    if let urlValue = copyString(current, "AXURL"),
+                       Self.looksLikeWebURL(urlValue) {
+                        return Self.normalizeWebURL(urlValue)
                     }
                 }
-            }
-
-            if let urlValue = copyString(current, "AXURL"), looksLikeURL(urlValue) {
-                return normalizeURL(urlValue)
             }
 
             if let children = copyElements(current, kAXChildrenAttribute as String) {
@@ -169,7 +255,6 @@ struct BrowserInspector: Sendable {
         var ref: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
         guard result == .success, let ref else { return nil }
-        // AXUIElement is a CFType; bridge carefully.
         let typeID = CFGetTypeID(ref)
         guard typeID == AXUIElementGetTypeID() else { return nil }
         return (ref as! AXUIElement)
@@ -183,6 +268,10 @@ struct BrowserInspector: Sendable {
     }
 
     private func copyString(_ element: AXUIElement, _ attribute: String) -> String? {
+        Self.copyStringStatic(element, attribute)
+    }
+
+    private static func copyStringStatic(_ element: AXUIElement, _ attribute: String) -> String? {
         var ref: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
         guard result == .success, let ref else { return nil }
@@ -200,37 +289,45 @@ struct BrowserInspector: Sendable {
         return nil
     }
 
-    private func looksLikeURL(_ value: String) -> Bool {
+    /// Only accepts http/https URLs or unambiguous bare web domains (never file://,
+    /// internal browser schemes, version strings like `v1.2.3`, or filenames like `README.md`).
+    static func looksLikeWebURL(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else {
+                return false
+            }
             return true
         }
-        if trimmed.contains(" "), !trimmed.contains("/") { return false }
-        if trimmed.contains(".") && !trimmed.contains(" ") {
-            let host = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
-            return host.contains(".")
+        // Reject explicit non-HTTP schemes such as file://, about:, chrome:, javascript:.
+        if lower.contains("://") || lower.hasPrefix("file:") || lower.hasPrefix("about:")
+            || lower.hasPrefix("chrome:") || lower.hasPrefix("javascript:") || lower.hasPrefix("data:") {
+            return false
         }
-        return false
+        // Bare host/path from browser address bars (e.g., "github.com/apple/swift").
+        guard let candidate = URL(string: "https://\(trimmed)"),
+              let host = candidate.host?.lowercased(),
+              host.contains(".")
+        else { return false }
+        let labels = host.split(separator: ".").map(String.init)
+        guard labels.count >= 2,
+              let tld = labels.last,
+              tld.count >= 2,
+              tld.allSatisfy({ $0.isLetter && $0.isASCII }),
+              !nonDomainFileExtensions.contains(tld),
+              labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) })
+        else { return false }
+        return true
     }
 
-    private func normalizeURL(_ value: String) -> String {
+    static func normalizeWebURL(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://") {
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return trimmed
         }
         return "https://\(trimmed)"
-    }
-
-    private func inferURLFromTitle(_ title: String) -> String? {
-        let cleaned = title
-            .replacingOccurrences(of: " - Google Chrome", with: "")
-            .replacingOccurrences(of: " — Mozilla Firefox", with: "")
-            .replacingOccurrences(of: " - Brave", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if looksLikeURL(cleaned), !cleaned.contains(" ") {
-            return normalizeURL(cleaned)
-        }
-        return nil
     }
 }

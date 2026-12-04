@@ -4,56 +4,81 @@ import SwiftUI
 struct ReportsView: View {
     @Environment(AppState.self) private var appState
 
-    /// What the preview pane is showing. Live and placeholder states refresh
-    /// themselves when matching analytics arrives; a saved snapshot stays put
-    /// until another report or day is selected.
+    private enum ReportMode: String, CaseIterable, Identifiable {
+        case daily = "Daily"
+        case weekly = "7-Day Digest"
+        case monthly = "30-Day Digest"
+
+        var id: String { rawValue }
+    }
+
     private enum PreviewSource: Equatable {
         case savedSnapshot
         case live
+        case digest
         case placeholder
     }
 
+    @State private var reportMode: ReportMode = .daily
     @State private var previewMarkdown: String = ""
     @State private var previewSource: PreviewSource = .placeholder
+    @State private var renderFormatted = true
 
     var body: some View {
         @Bindable var appState = appState
 
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 12) {
                 Text("Reports")
                     .font(.largeTitle.weight(.semibold))
                 Spacer()
+                Picker("Mode", selection: $reportMode) {
+                    ForEach(ReportMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
+
                 DayPickerBar(day: $appState.selectedDay) { day in
                     appState.selectDay(day)
                 }
-                Button("Generate") {
-                    generateReport()
+
+                if reportMode == .daily {
+                    Button("Generate") {
+                        generateReport()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(hasNoRawSessions)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(hasNoRawSessions)
 
                 Menu("Export…") {
-                    Button("Saved report (.md)") {
-                        if let snapshot = savedSnapshot {
-                            appState.exportSavedReport(snapshot, format: .markdown)
+                    if reportMode == .daily {
+                        Button("Saved report (.md)") {
+                            if let snapshot = savedSnapshot {
+                                appState.exportSavedReport(snapshot, format: .markdown)
+                            }
+                        }
+                        .disabled(savedSnapshot == nil)
+
+                        Button("Regenerate from sessions (.md)") {
+                            appState.exportReportToDownloads(format: .markdown)
+                        }
+                        .disabled(hasNoRawSessions)
+
+                        Button("Sessions as CSV (.csv)") {
+                            appState.exportReportToDownloads(format: .csv)
+                        }
+                        .disabled(hasNoRawSessions)
+                    } else {
+                        Button("Export \(reportMode.rawValue) (.md)") {
+                            appState.exportWeeklyDigestToDownloads(days: reportMode == .monthly ? 30 : 7)
                         }
                     }
-                    .disabled(savedSnapshot == nil)
-
-                    Button("Regenerate from sessions (.md)") {
-                        appState.exportReportToDownloads(format: .markdown)
-                    }
-                    .disabled(hasNoRawSessions)
-
-                    Button("Sessions as CSV (.csv)") {
-                        appState.exportReportToDownloads(format: .csv)
-                    }
-                    .disabled(hasNoRawSessions)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help(hasNoRawSessions ? "Raw sessions for this day are gone; only the saved Markdown can be exported." : "")
             }
             .padding(20)
 
@@ -61,17 +86,18 @@ struct ReportsView: View {
 
             HSplitView {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("History")
+                    Text("Saved Daily History")
                         .font(.headline)
                         .padding(16)
                     if appState.snapshots.isEmpty {
-                        Text("Generated reports will appear here.")
+                        Text("Generated or auto-saved daily reports will appear here.")
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 16)
                         Spacer()
                     } else {
                         List(appState.snapshots) { snap in
                             Button {
+                                reportMode = .daily
                                 showSnapshot(snap)
                                 appState.selectDay(snap.dayStart)
                             } label: {
@@ -94,14 +120,17 @@ struct ReportsView: View {
                         .listStyle(.inset)
                     }
                 }
-                .frame(minWidth: 260, idealWidth: 280)
+                .frame(minWidth: 250, idealWidth: 270)
 
-                MarkdownPreview(text: previewMarkdown)
+                MarkdownPreview(text: previewMarkdown, renderFormatted: $renderFormatted)
                     .frame(minWidth: 480)
             }
         }
         .onAppear(perform: loadPreview)
         .onChange(of: appState.selectedDay) { _, _ in
+            loadPreview()
+        }
+        .onChange(of: reportMode) { _, _ in
             loadPreview()
         }
         .onChange(of: appState.analyticsRevision) { _, _ in
@@ -111,8 +140,7 @@ struct ReportsView: View {
             refreshIfLive()
         }
         .onChange(of: appState.snapshots) { _, _ in
-            // Reflect reports generated via ⌘⇧R or the Menu Bar immediately.
-            if let snapshot = savedSnapshot {
+            if reportMode == .daily, let snapshot = savedSnapshot {
                 previewMarkdown = snapshot.markdown
                 previewSource = .savedSnapshot
             }
@@ -124,8 +152,6 @@ struct ReportsView: View {
         return appState.snapshots.first { Calendar.current.isDate($0.dayStart, inSameDayAs: dayStart) }
     }
 
-    /// Raw sessions expired after retention — a regenerated export would not
-    /// match what the user is looking at.
     private var hasNoRawSessions: Bool {
         guard let analytics = appState.analytics,
               Calendar.current.isDate(analytics.dayStart, inSameDayAs: appState.selectedDay)
@@ -137,8 +163,6 @@ struct ReportsView: View {
         let day = appState.selectedDay
         Task {
             if let snap = await appState.generateReport(for: day) {
-                // Guard against the user having moved to another day while the
-                // report was generated.
                 guard Calendar.current.isDate(day, inSameDayAs: appState.selectedDay) else { return }
                 previewMarkdown = snap.markdown
                 previewSource = .savedSnapshot
@@ -152,6 +176,20 @@ struct ReportsView: View {
     }
 
     private func loadPreview() {
+        if reportMode != .daily {
+            previewSource = .digest
+            let targetRange: AnalyticsRange = reportMode == .monthly ? .month : .week
+            let anchor = appState.selectedDay
+            Task {
+                if let period = try? await appState.store.periodAnalytics(range: targetRange, anchorDay: anchor) {
+                    previewMarkdown = ReportGenerator.periodMarkdown(for: period)
+                } else {
+                    previewMarkdown = "_Could not generate digest._"
+                }
+            }
+            return
+        }
+
         if let snapshot = savedSnapshot {
             previewMarkdown = snapshot.markdown
             previewSource = .savedSnapshot
@@ -173,10 +211,8 @@ struct ReportsView: View {
         }
     }
 
-    /// Live and loading previews follow analytics updates; a stored snapshot
-    /// must not be replaced by a background refresh.
     private func refreshIfLive() {
-        guard previewSource != .savedSnapshot else { return }
+        guard previewSource != .savedSnapshot && previewSource != .digest else { return }
         loadPreview()
     }
 
@@ -187,13 +223,22 @@ struct ReportsView: View {
 
 struct MarkdownPreview: View {
     let text: String
+    @Binding var renderFormatted: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Markdown")
+                Text(renderFormatted ? "Preview" : "Markdown")
                     .font(.headline)
                 Spacer()
+                Picker("Format", selection: $renderFormatted) {
+                    Text("Rendered").tag(true)
+                    Text("Raw").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 150)
+
                 Button {
                     copy()
                 } label: {
@@ -205,11 +250,17 @@ struct MarkdownPreview: View {
             .padding(16)
             Divider()
             ScrollView {
-                Text(text)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+                if renderFormatted {
+                    RenderedMarkdownView(markdown: text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
+                } else {
+                    Text(text)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -218,5 +269,151 @@ struct MarkdownPreview: View {
     private func copy() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+/// Clean native SwiftUI renderer for Lumen's Markdown reports (headings, tables, lists, inline emphasis).
+struct RenderedMarkdownView: View {
+    let markdown: String
+
+    private enum Block: Identifiable {
+        case heading(level: Int, text: String, index: Int)
+        case table(headers: [String], rows: [[String]], index: Int)
+        case bullet(text: String, index: Int)
+        case paragraph(text: String, index: Int)
+
+        var id: Int {
+            switch self {
+            case let .heading(_, _, i),
+                 let .table(_, _, i),
+                 let .bullet(_, i),
+                 let .paragraph(_, i):
+                return i
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(parseBlocks()) { block in
+                switch block {
+                case let .heading(level, text, _):
+                    Text(inlineAttributed(text))
+                        .font(level == 1 ? .title.weight(.bold) : (level == 2 ? .title3.weight(.semibold) : .headline))
+                        .padding(.top, level == 1 ? 0 : 8)
+                case let .bullet(text, _):
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•")
+                            .foregroundStyle(.secondary)
+                        Text(inlineAttributed(text))
+                            .textSelection(.enabled)
+                    }
+                case let .paragraph(text, _):
+                    Text(inlineAttributed(text))
+                        .textSelection(.enabled)
+                case let .table(headers, rows, _):
+                    tableView(headers: headers, rows: rows)
+                }
+            }
+        }
+    }
+
+    private func tableView(headers: [String], rows: [[String]]) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ForEach(Array(headers.enumerated()), id: \.offset) { idx, cell in
+                    Text(cell)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: idx == 0 ? .leading : .trailing)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.05))
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                Divider()
+                HStack(spacing: 12) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { cIdx, cell in
+                        Text(inlineAttributed(cell))
+                            .font(.callout.monospacedDigit())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: cIdx == 0 ? .leading : .trailing)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    private func inlineAttributed(_ raw: String) -> AttributedString {
+        (try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(raw)
+    }
+
+    private func parseBlocks() -> [Block] {
+        let lines = markdown.components(separatedBy: .newlines)
+        var blocks: [Block] = []
+        var i = 0
+        var blockIndex = 0
+
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                i += 1
+                continue
+            }
+            if line.hasPrefix("### ") {
+                blocks.append(.heading(level: 3, text: String(line.dropFirst(4)), index: blockIndex))
+                blockIndex += 1
+                i += 1
+            } else if line.hasPrefix("## ") {
+                blocks.append(.heading(level: 2, text: String(line.dropFirst(3)), index: blockIndex))
+                blockIndex += 1
+                i += 1
+            } else if line.hasPrefix("# ") {
+                blocks.append(.heading(level: 1, text: String(line.dropFirst(2)), index: blockIndex))
+                blockIndex += 1
+                i += 1
+            } else if line.hasPrefix("|"), i + 1 < lines.count, lines[i + 1].contains("---") {
+                let headers = splitTableRow(line)
+                i += 2
+                var rows: [[String]] = []
+                while i < lines.count {
+                    let rowLine = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard rowLine.hasPrefix("|") else { break }
+                    rows.append(splitTableRow(rowLine))
+                    i += 1
+                }
+                blocks.append(.table(headers: headers, rows: rows, index: blockIndex))
+                blockIndex += 1
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                blocks.append(.bullet(text: String(line.dropFirst(2)), index: blockIndex))
+                blockIndex += 1
+                i += 1
+            } else {
+                blocks.append(.paragraph(text: line, index: blockIndex))
+                blockIndex += 1
+                i += 1
+            }
+        }
+        return blocks
+    }
+
+    private func splitTableRow(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed
+            .components(separatedBy: "|")
+            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\|", with: "|") }
     }
 }

@@ -78,6 +78,12 @@ final class BackupController {
         didSet { defaults.set(frequency.rawValue, forKey: Keys.frequency) }
     }
 
+    var encryptionEnabled: Bool {
+        didSet { defaults.set(encryptionEnabled, forKey: Keys.encryptionEnabled) }
+    }
+
+    private(set) var hasSavedPassphrase = false
+
     /// The Drive account when the backup folder is inside Google Drive.
     var driveEmail: String? { folderURL.flatMap(GoogleDriveLocator.email(containing:)) }
 
@@ -117,6 +123,7 @@ final class BackupController {
         static let folderPath = "backup.folderPath"
         static let lastSuccess = "backup.lastSuccess"
         static let lastError = "backup.lastError"
+        static let encryptionEnabled = "backup.encryptionEnabled"
     }
 
     /// Failed automatic attempts are retried after this long; manual retries
@@ -146,6 +153,8 @@ final class BackupController {
         service = BackupService(gate: gate, destinationTimeout: destinationTimeout)
         automaticEnabled = defaults.bool(forKey: Keys.automatic)
         frequency = defaults.string(forKey: Keys.frequency).flatMap(BackupFrequency.init(rawValue:)) ?? .weekly
+        encryptionEnabled = defaults.bool(forKey: Keys.encryptionEnabled)
+        hasSavedPassphrase = BackupCrypto.loadPassphrase() != nil
         lastBackupAt = defaults.object(forKey: Keys.lastSuccess) as? Date
         lastError = defaults.string(forKey: Keys.lastError)
         restorePending = FileManager.default.fileExists(
@@ -264,13 +273,53 @@ final class BackupController {
         automaticEnabled = true
     }
 
+    func setEncryptionPassphrase(_ passphrase: String) -> Bool {
+        let trimmed = passphrase.trimmingCharacters(in: .newlines)
+        guard trimmed.count >= 6 else {
+            recordError(BackupCryptoError.invalidPassphrase.localizedDescription)
+            return false
+        }
+        guard BackupCrypto.savePassphrase(trimmed) else {
+            recordError("Could not store backup passphrase in Keychain.")
+            return false
+        }
+        hasSavedPassphrase = true
+        encryptionEnabled = true
+        clearError()
+        return true
+    }
+
+    func disableEncryption(removePassphrase: Bool = true) {
+        encryptionEnabled = false
+        if removePassphrase {
+            BackupCrypto.deletePassphrase()
+            hasSavedPassphrase = false
+        }
+        clearError()
+    }
+
     func backUpNow(now: Date = .now) async {
         guard !isBusy, !restorePending, let folderURL else { return }
+        let activePassphrase: String?
+        if encryptionEnabled {
+            guard let pass = BackupCrypto.loadPassphrase(), !pass.isEmpty else {
+                recordError("Backup encryption is enabled, but no passphrase is saved. Set a passphrase in Backups.")
+                return
+            }
+            activePassphrase = pass
+        } else {
+            activePassphrase = nil
+        }
+
         activity = .backingUp
         lastAttemptAt = now
         defer { activity = .idle }
         do {
-            let published = try await service.createBackup(store: store, destination: folderURL)
+            let published = try await service.createBackup(
+                store: store,
+                destination: folderURL,
+                passphrase: activePassphrase
+            )
             seriesFolderName = published.deletingLastPathComponent().lastPathComponent
             lastBackupAt = now
             defaults.set(now, forKey: Keys.lastSuccess)
@@ -303,12 +352,23 @@ final class BackupController {
         guard !isBusy, !restorePending else { return }
         let panel = NSOpenPanel()
         panel.title = "Restore Lumen Backup"
-        panel.message = "Unzip a Lumen backup, then select its extracted Lumen folder."
+        panel.message = "Select an extracted Lumen folder, or an encrypted .\(BackupCrypto.fileExtension) file."
         panel.prompt = "Select Backup"
-        panel.canChooseFiles = false
+        panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let source = panel.url else { return }
+
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: source.path, isDirectory: &isDir)
+        let isEncrypted = !isDir.boolValue && BackupCrypto.isEncryptedFile(source)
+
+        var passphrase: String?
+        if isEncrypted {
+            guard let entered = promptForRestorePassphrase() else { return }
+            passphrase = entered
+        }
+
         let alert = NSAlert()
         alert.messageText = "Restore this backup on the next launch?"
         alert.informativeText =
@@ -318,11 +378,16 @@ final class BackupController {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         activity = .stagingRestore
         let liveDir = store.directory
+        let enteredPass = passphrase
         Task {
             defer { activity = .idle }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try BackupRestore.stage(from: source, live: liveDir)
+                    if let enteredPass {
+                        try BackupRestore.stageEncrypted(from: source, passphrase: enteredPass, live: liveDir)
+                    } else {
+                        try BackupRestore.stage(from: source, live: liveDir)
+                    }
                 }.value
                 restorePending = true
                 clearError()
@@ -330,6 +395,20 @@ final class BackupController {
                 recordError(error.localizedDescription)
             }
         }
+    }
+
+    private func promptForRestorePassphrase() -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Enter Backup Passphrase"
+        alert.informativeText = "This backup is encrypted. Enter the passphrase used when it was created."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.placeholderString = "Passphrase"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Decrypt & Continue")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
     }
 
     func cancelPendingRestore() {

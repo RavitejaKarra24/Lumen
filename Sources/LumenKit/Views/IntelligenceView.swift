@@ -142,8 +142,19 @@ struct IntelligenceView: View {
             ?? "Run Analyze to generate today’s learning summary."
 
         return VStack(alignment: .leading, spacing: 12) {
-            Label("Learning summary", systemImage: "graduationcap.fill")
-                .font(.headline)
+            HStack {
+                Label("Learning summary", systemImage: "graduationcap.fill")
+                    .font(.headline)
+                Spacer()
+                if intel.lastRunUsedLLM {
+                    Label("Local LLM", systemImage: "cpu")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.purple)
+                }
+            }
             Text(body)
                 .font(.body)
                 .textSelection(.enabled)
@@ -173,7 +184,9 @@ struct IntelligenceView: View {
                 Text("As you browse and work, recurring topics will cluster here.")
                     .foregroundStyle(.secondary)
             } else {
-                FlowInterestChips(interests: Array(interests.prefix(16)))
+                FlowInterestChips(interests: Array(interests.prefix(16))) { topic in
+                    appState.drillDownToTimeline(searchText: topic)
+                }
                 ForEach(Array(interests.prefix(6))) { interest in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -408,16 +421,23 @@ struct InsightRow: View {
 
 struct FlowInterestChips: View {
     let interests: [InterestSignal]
+    var onSelect: ((String) -> Void)? = nil
 
     var body: some View {
         FlowLayout(spacing: 8) {
             ForEach(interests) { interest in
-                Text(interest.topic)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.purple.opacity(0.15), in: Capsule())
-                    .foregroundStyle(.purple)
+                Button {
+                    onSelect?(interest.topic)
+                } label: {
+                    Text(interest.topic)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.purple)
+                }
+                .buttonStyle(.plain)
+                .help("Filter Timeline by “\(interest.topic)”")
             }
         }
     }

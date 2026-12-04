@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 struct BehaviourView: View {
@@ -244,38 +245,70 @@ struct BehaviourView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                // Simple hour bars for deep work
-                Text("Deep work by hour")
+                // Interactive Swift Charts hourly deep-work & distraction chart
+                Text("Deep work & distraction by hour")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
 
-                let maxDeep = max(weekly.hourBuckets.map(\.deepWorkDuration).max() ?? 1, 1)
-                HStack(alignment: .bottom, spacing: 3) {
+                Chart {
                     ForEach(weekly.hourBuckets) { bucket in
-                        let h = max(4, CGFloat(bucket.deepWorkDuration / maxDeep) * 64)
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Color.blue.opacity(bucket.deepWorkDuration > 0 ? 0.85 : 0.15))
-                            .frame(width: 8, height: h)
-                            .help("\(WeeklyPatternAnalyzer.formatHour(bucket.hour)): \(DurationFormat.compact(bucket.deepWorkDuration)) deep work")
+                        BarMark(
+                            x: .value("Hour", bucket.hour),
+                            y: .value("Minutes", bucket.deepWorkDuration / 60)
+                        )
+                        .foregroundStyle(Color.blue.gradient)
+                        .cornerRadius(2)
+
+                        if bucket.distractionDuration > 0 {
+                            BarMark(
+                                x: .value("Hour", bucket.hour),
+                                y: .value("Minutes", bucket.distractionDuration / 60)
+                            )
+                            .foregroundStyle(Color.red.opacity(0.65))
+                            .cornerRadius(2)
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack {
-                    Text("12am")
-                    Spacer()
-                    Text("6am")
-                    Spacer()
-                    Text("12pm")
-                    Spacer()
-                    Text("6pm")
-                    Spacer()
-                    Text("11pm")
+                .chartXScale(domain: 0...23)
+                .chartXAxis {
+                    AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                        AxisValueLabel {
+                            if let h = value.as(Int.self) {
+                                Text(WeeklyPatternAnalyzer.formatHour(h))
+                                    .font(.caption2)
+                            }
+                        }
+                    }
                 }
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(maxWidth: 264)
+                .chartYAxis {
+                    AxisMarks(position: .leading) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let m = value.as(Double.self) {
+                                Text("\(Int(m))m").font(.caption2)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 110)
+
+                if !weekly.weekdayBuckets.isEmpty {
+                    Text("Focus score by weekday")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                    Chart(weekly.weekdayBuckets) { day in
+                        BarMark(
+                            x: .value("Day", day.label),
+                            y: .value("Focus", day.focusScore)
+                        )
+                        .foregroundStyle(Color.orange.gradient)
+                        .cornerRadius(3)
+                    }
+                    .chartYScale(domain: 0...100)
+                    .frame(height: 85)
+                }
 
                 HStack {
                     metricChip("Active", DurationFormat.compact(weekly.totalActive))
@@ -462,6 +495,9 @@ struct BehaviourView: View {
 struct FocusSessionCard: View {
     @Environment(AppState.self) private var appState
     @State private var durationMinutes = 25.0
+    @State private var customTitle = ""
+    @State private var selectedProject = ""
+    @State private var sessionTag = ""
 
     var body: some View {
         let engine = appState.behaviour
@@ -481,6 +517,26 @@ struct FocusSessionCard: View {
                 Text(session.title)
                     .font(.title3.weight(.semibold))
                     .lineLimit(2)
+                if session.projectName != nil || session.tag != nil {
+                    HStack(spacing: 8) {
+                        if let project = session.projectName {
+                            Label(project, systemImage: "folder.fill")
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.blue)
+                        }
+                        if let tag = session.tag {
+                            Label(tag, systemImage: "tag.fill")
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
                 Text(DurationFormat.clock(engine.focusRemainingSeconds))
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .monospacedDigit()
@@ -498,28 +554,66 @@ struct FocusSessionCard: View {
                     .buttonStyle(.bordered)
                 }
             } else {
-                Text("Start an intentional work block. Active computer time during the session contributes to your deep-work goal, and the timer survives app relaunches.")
+                Text("Start an intentional work block with a custom goal, duration, and optional project or tag.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                HStack {
-                    Picker("Duration", selection: $durationMinutes) {
-                        Text("25 min").tag(25.0)
-                        Text("45 min").tag(45.0)
-                        Text("60 min").tag(60.0)
-                        Text("90 min").tag(90.0)
+                HStack(spacing: 10) {
+                    TextField(
+                        engine.snapshot?.recommendations.first?.title ?? "What are you focusing on?",
+                        text: $customTitle
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    if !engine.projects.isEmpty {
+                        Picker("Project", selection: $selectedProject) {
+                            Text("No project").tag("")
+                            ForEach(engine.projects) { project in
+                                Text(project.name).tag(project.name)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 160)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 360)
+
+                    TextField("Tag", text: $sessionTag)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 120)
+                }
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        ForEach([15.0, 25.0, 45.0, 60.0, 90.0], id: \.self) { preset in
+                            Button("\(Int(preset))m") {
+                                durationMinutes = preset
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(durationMinutes == preset ? .blue : .secondary)
+                        }
+                    }
+
+                    Stepper("\(Int(durationMinutes)) min", value: $durationMinutes, in: 5...180, step: 5)
+                        .monospacedDigit()
+                        .frame(width: 115)
 
                     Spacer()
                     Button("Start Focus Session") {
                         engine.defaultFocusMinutes = durationMinutes
+                        let typed = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let chosenTitle = typed.isEmpty
+                            ? engine.snapshot?.recommendations.first?.title
+                            : typed
+                        let chosenProject = selectedProject.isEmpty ? nil : selectedProject
+                        let chosenTag = sessionTag.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task {
                             await engine.startFocusSession(
-                                title: engine.snapshot?.recommendations.first?.title,
-                                durationMinutes: durationMinutes
+                                title: chosenTitle,
+                                durationMinutes: durationMinutes,
+                                projectName: chosenProject,
+                                tag: chosenTag.isEmpty ? nil : chosenTag
                             )
+                            customTitle = ""
+                            sessionTag = ""
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -537,7 +631,7 @@ struct FocusSessionCard: View {
     }
 
     private func syncDuration(from minutes: Double) {
-        durationMinutes = [25, 45, 60, 90].contains(minutes) ? minutes : 25
+        durationMinutes = min(180, max(5, minutes))
     }
 }
 

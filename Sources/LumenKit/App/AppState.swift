@@ -5,6 +5,7 @@ import SwiftUI
 enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     case today
     case timeline
+    case search
     case apps
     case websites
     case intelligence
@@ -19,6 +20,7 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .today: "Today"
         case .timeline: "Timeline"
+        case .search: "Search"
         case .apps: "Apps"
         case .websites: "Websites"
         case .intelligence: "Intelligence"
@@ -33,6 +35,7 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .today: "sun.max.fill"
         case .timeline: "timeline.selection"
+        case .search: "magnifyingglass"
         case .apps: "square.grid.2x2.fill"
         case .websites: "globe"
         case .intelligence: "sparkles"
@@ -55,26 +58,55 @@ final class AppState {
     let loginItem = LoginItemController()
     let noteDrafts = NoteDrafts()
     let backups: BackupController
+    let calendar: CalendarService
+    let localLLM: LocalLLMService
+    let hotkeys = GlobalHotkeyManager()
+    let updater = UpdateChecker()
 
     var selectedSidebar: SidebarItem = .today
     /// Normalized to start-of-day so day picker arithmetic never gets tripped
     /// up by the launch time-of-day.
     var selectedDay: Date = Calendar.current.startOfDay(for: .now)
+    var selectedRange: AnalyticsRange = .day
+    var customRangeStart: Date = Calendar.current.date(
+        byAdding: .day,
+        value: -6,
+        to: Calendar.current.startOfDay(for: .now)
+    ) ?? Calendar.current.startOfDay(for: .now)
+    var customRangeEnd: Date = Calendar.current.startOfDay(for: .now)
     /// True while the user is viewing today; automatically rolls `selectedDay`
     /// forward when the calendar day crosses midnight.
     private(set) var followsToday = true
     var isDashboardVisible = false
     var analytics: DayAnalytics?
+    var periodAnalytics: PeriodAnalytics?
     private(set) var analyticsRevision = 0
     var tagDefinitions: [TagDefinition] = []
+    var classificationRules: [ClassificationRule] = []
+    var exclusionRules: [PrivacyExclusionRule] = []
     var snapshots: [DailySnapshot] = []
     var insights: [InsightRecord] = []
+    var timelineFilter = TimelineFilter()
+    var pendingTimelineSelectionID: UUID?
+    var showQuickNoteSheet = false
     var isRefreshing = false
     var statusMessage: String?
     var showOnboarding: Bool
     var didBootstrap = false
     /// Persisted so Pause Tracking survives relaunch and pauses automatic capture.
     private(set) var isTrackingPaused: Bool
+    private(set) var pausedUntil: Date?
+
+    var globalHotkeysEnabled: Bool {
+        didSet {
+            defaults.set(globalHotkeysEnabled, forKey: "globalHotkeysEnabled")
+            syncGlobalHotkeys()
+        }
+    }
+
+    var autoSaveReportsEnabled: Bool {
+        didSet { defaults.set(autoSaveReportsEnabled, forKey: "autoSaveReportsEnabled") }
+    }
 
     var idleThresholdMinutes: Double {
         didSet {
@@ -112,6 +144,8 @@ final class AppState {
         self.intelligence = IntelligenceService(store: store, defaults: defaults)
         self.behaviour = BehaviourEngine(store: store, defaults: defaults)
         self.backups = BackupController(defaults: defaults, store: store)
+        self.calendar = CalendarService(defaults: defaults)
+        self.localLLM = LocalLLMService(defaults: defaults)
 
         let storedIdle = defaults.object(forKey: "idleThresholdMinutes") as? Double
         idleThresholdMinutes = storedIdle ?? 2
@@ -119,7 +153,23 @@ final class AppState {
         retentionDays = (defaults.object(forKey: "retentionDays") as? Int) ?? 0
         showOnboarding = !defaults.bool(forKey: "didCompleteOnboarding")
         isTrackingPaused = defaults.bool(forKey: "trackingPaused")
+        pausedUntil = defaults.object(forKey: "trackingPausedUntil") as? Date
+        globalHotkeysEnabled = defaults.bool(forKey: "globalHotkeysEnabled")
+        autoSaveReportsEnabled = (defaults.object(forKey: "autoSaveReportsEnabled") as? Bool) ?? true
 
+        if let pausedUntil, pausedUntil <= .now {
+            self.pausedUntil = nil
+            defaults.removeObject(forKey: "trackingPausedUntil")
+            if isTrackingPaused {
+                isTrackingPaused = false
+                defaults.set(false, forKey: "trackingPaused")
+            }
+        }
+
+        recorder.activeMeetingTitleProvider = { [weak self] in
+            self?.calendar.currentMeetingTitle()
+        }
+        intelligence.localLLM = localLLM
         intelligence.setTrackingPaused(isTrackingPaused)
         intelligence.shouldSkipAutomaticCycle = { [weak self] in
             guard let self else { return true }
@@ -128,6 +178,9 @@ final class AppState {
         behaviour.shouldSkipBackgroundEvaluation = { [weak self] in
             guard let self else { return true }
             return self.isTrackingPaused || self.recorder.isCurrentlyIdle || self.recorder.isSuspended
+        }
+        behaviour.isInScheduledMeeting = { [weak self] in
+            self?.calendar.currentMeetingTitle() != nil
         }
     }
 
@@ -172,11 +225,15 @@ final class AppState {
         startPeriodicRefresh()
         refreshAnalytics()
         applyRetentionPolicy()
+        syncGlobalHotkeys()
+        Task { await autoSavePreviousDayReportIfNeeded() }
     }
 
     func startRecordingIfPossible() {
         isTrackingPaused = false
+        pausedUntil = nil
         defaults.set(false, forKey: "trackingPaused")
+        defaults.removeObject(forKey: "trackingPausedUntil")
         intelligence.setTrackingPaused(false)
         permissions.refresh()
         recorder.start()
@@ -184,14 +241,76 @@ final class AppState {
     }
 
     func stopRecording() {
+        pauseTracking(for: nil)
+    }
+
+    /// Pauses tracking indefinitely (nil) or until a fixed duration elapses.
+    func pauseTracking(for duration: TimeInterval?) {
         isTrackingPaused = true
         defaults.set(true, forKey: "trackingPaused")
+        if let duration, duration > 0 {
+            let until = Date.now.addingTimeInterval(duration)
+            pausedUntil = until
+            defaults.set(until, forKey: "trackingPausedUntil")
+            setStatus("Paused until \(until.formatted(date: .omitted, time: .shortened))")
+        } else {
+            pausedUntil = nil
+            defaults.removeObject(forKey: "trackingPausedUntil")
+        }
         intelligence.setTrackingPaused(true)
         recorder.stop()
     }
 
+    func pauseUntilTomorrow(calendar: Calendar = .current, now: Date = .now) {
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
+            ?? now.addingTimeInterval(86400)
+        pauseTracking(for: max(60, tomorrow.timeIntervalSince(now)))
+    }
+
+    func checkTimedPauseExpiry(now: Date = .now) {
+        guard isTrackingPaused, let until = pausedUntil, until <= now else { return }
+        startRecordingIfPossible()
+        setStatus("Timed pause ended — tracking resumed")
+    }
+
+    private func syncGlobalHotkeys() {
+        guard globalHotkeysEnabled else {
+            hotkeys.unregister()
+            return
+        }
+        hotkeys.register { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .togglePause:
+                if self.recorder.isRunning {
+                    self.stopRecording()
+                    self.setStatus("Tracking paused")
+                } else {
+                    self.startRecordingIfPossible()
+                    self.setStatus("Tracking resumed")
+                }
+            case .toggleFocus:
+                Task {
+                    if self.behaviour.activeFocusSession != nil {
+                        await self.behaviour.endFocusSession()
+                        self.setStatus("Focus session ended")
+                    } else {
+                        await self.behaviour.startFocusSession(
+                            title: self.behaviour.snapshot?.recommendations.first?.title
+                        )
+                        self.setStatus("Focus session started")
+                    }
+                }
+            case .quickNote:
+                self.showQuickNoteSheet = true
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
     /// Stops all timers, observers, and background loops before termination.
     func shutdownServices() {
+        hotkeys.unregister()
         refreshTask?.cancel()
         refreshTask = nil
         analyticsRefreshTask?.cancel()
@@ -210,18 +329,33 @@ final class AppState {
         analyticsRefreshTask?.cancel()
         if showsProgress { isRefreshing = true }
         let day = selectedDay
+        let range = selectedRange
+        let customStart = customRangeStart
+        let customEnd = customRangeEnd
         analyticsRefreshTask = Task {
             do {
                 let result = try await store.analytics(for: day)
+                let period = try await store.periodAnalytics(
+                    range: range,
+                    anchorDay: day,
+                    customStart: customStart,
+                    customEnd: customEnd
+                )
                 let tags = try await store.allTags()
+                let rules = try await store.allClassificationRules()
+                let exclusions = try await store.allExclusionRules()
                 let snaps = try await store.allSnapshots()
                 let dayInsights = try await store.insights(on: day)
                 guard !Task.isCancelled,
-                      Calendar.current.isDate(day, inSameDayAs: selectedDay)
+                      Calendar.current.isDate(day, inSameDayAs: selectedDay),
+                      range == selectedRange
                 else { return }
                 analytics = result
+                periodAnalytics = period
                 analyticsRevision += 1
                 tagDefinitions = tags
+                classificationRules = rules
+                exclusionRules = exclusions
                 snapshots = snaps
                 insights = dayInsights
                 surfacePersistenceHealth()
@@ -272,6 +406,35 @@ final class AppState {
         refreshAnalytics()
     }
 
+    func selectRange(_ range: AnalyticsRange) {
+        guard selectedRange != range else { return }
+        selectedRange = range
+        refreshAnalytics()
+    }
+
+    func drillDownToTimeline(
+        appName: String? = nil,
+        bundleIdentifier: String? = nil,
+        domain: String? = nil,
+        category: ActivityCategory? = nil,
+        searchText: String = "",
+        day: Date? = nil,
+        segmentID: UUID? = nil
+    ) {
+        if let day {
+            selectDay(day)
+        }
+        timelineFilter = TimelineFilter(
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            domain: domain,
+            category: category,
+            searchText: searchText
+        )
+        pendingTimelineSelectionID = segmentID
+        selectedSidebar = .timeline
+    }
+
     /// Advances `selectedDay` when the user is following today and the calendar
     /// day rolls over midnight.
     func rolloverDayIfNeeded(calendar: Calendar = .current, now: Date = .now) {
@@ -280,6 +443,22 @@ final class AppState {
         if !calendar.isDate(selectedDay, inSameDayAs: todayStart) {
             selectedDay = todayStart
             refreshAnalytics(showsProgress: false)
+            Task { await autoSavePreviousDayReportIfNeeded(now: now) }
+        }
+    }
+
+    func autoSavePreviousDayReportIfNeeded(now: Date = .now, calendar: Calendar = .current) async {
+        guard autoSaveReportsEnabled else { return }
+        guard let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)) else { return }
+        do {
+            if try await store.snapshot(on: yesterday) != nil { return }
+            let dayAnalytics = try await store.analytics(for: yesterday, calendar: calendar, now: now)
+            guard dayAnalytics.activeDuration >= 60 else { return }
+            let snapshot = ReportGenerator.makeSnapshot(from: dayAnalytics)
+            try await store.upsertSnapshot(snapshot)
+            snapshots = try await store.allSnapshots()
+        } catch {
+            // Best-effort background auto-snapshot.
         }
     }
 
@@ -549,6 +728,207 @@ final class AppState {
         }
     }
 
+    func updateTagDefinition(id: UUID, name: String, colorHex: String) {
+        Task {
+            do {
+                try await store.updateTag(id: id, name: name, colorHex: colorHex)
+                tagDefinitions = try await store.allTags()
+                refreshAnalytics()
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Timeline Editing, Rules, Exclusions, Search, Quick Note
+
+    func deleteSegments(_ ids: Set<UUID>) {
+        Task {
+            do {
+                try await store.deleteSegments(ids: ids)
+                intelligence.invalidateCache(for: selectedDay)
+                refreshAnalytics()
+                setStatus("Deleted \(ids.count) session\(ids.count == 1 ? "" : "s")")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func mergeSegments(_ ids: Set<UUID>) {
+        Task {
+            do {
+                if let merged = try await store.mergeSegments(ids: ids) {
+                    pendingTimelineSelectionID = merged.id
+                    intelligence.invalidateCache(for: selectedDay)
+                    refreshAnalytics()
+                    setStatus("Merged \(ids.count) sessions")
+                }
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func bulkAddTag(_ tag: String, to ids: Set<UUID>) {
+        Task {
+            do {
+                try await store.addTag(tag, toSegmentIDs: ids)
+                tagDefinitions = try await store.allTags()
+                refreshAnalytics()
+                setStatus("Tagged \(ids.count) session\(ids.count == 1 ? "" : "s")")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func addManualBlock(
+        title: String,
+        startAt: Date,
+        endAt: Date,
+        category: ActivityCategory,
+        sessionKind: SessionKind,
+        tags: [String],
+        notes: String
+    ) {
+        Task {
+            do {
+                let inserted = try await store.insertManualSegment(
+                    title: title,
+                    startAt: startAt,
+                    endAt: endAt,
+                    category: category,
+                    sessionKind: sessionKind,
+                    tags: tags,
+                    notes: notes
+                )
+                pendingTimelineSelectionID = inserted.id
+                tagDefinitions = try await store.allTags()
+                refreshAnalytics()
+                setStatus("Added manual block “\(inserted.appName)”")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    @discardableResult
+    func addQuickNoteToCurrentSession(_ note: String) async -> Bool {
+        let cleaned = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        do {
+            if let open = try await store.openSegment(), !open.isIdle {
+                try await store.appendNote(cleaned, to: open.id)
+                refreshAnalytics(showsProgress: false)
+                setStatus("Note added to \(open.appName)")
+                return true
+            }
+            // Fallback to most recent non-idle session today.
+            let (start, end) = AnalyticsService.dayInterval(for: .now)
+            let todaySegments = try await store.segments(from: start, to: end)
+            if let recent = todaySegments.last(where: { !$0.isIdle }) {
+                try await store.appendNote(cleaned, to: recent.id)
+                refreshAnalytics(showsProgress: false)
+                setStatus("Note added to \(recent.appName)")
+                return true
+            }
+            setStatus("No active session to attach note to")
+            return false
+        } catch {
+            setStatus("Note failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func saveClassificationRule(_ rule: ClassificationRule, reclassifyToday: Bool = true) {
+        Task {
+            do {
+                try await store.upsertClassificationRule(rule)
+                classificationRules = try await store.allClassificationRules()
+                if reclassifyToday {
+                    let (start, end) = AnalyticsService.dayInterval(for: selectedDay)
+                    _ = try await store.reclassifySegments(from: start, to: end)
+                }
+                refreshAnalytics()
+                setStatus("Saved rule “\(rule.displayLabel)”")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func deleteClassificationRule(_ rule: ClassificationRule) {
+        Task {
+            do {
+                try await store.deleteClassificationRule(id: rule.id)
+                classificationRules = try await store.allClassificationRules()
+                refreshAnalytics()
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func reclassifySelectedDay() {
+        let targetDay = selectedDay
+        Task {
+            do {
+                let (start, end) = AnalyticsService.dayInterval(for: targetDay)
+                let count = try await store.reclassifySegments(from: start, to: end)
+                refreshAnalytics()
+                setStatus("Reclassified \(count) session\(count == 1 ? "" : "s")")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func saveExclusionRule(_ rule: PrivacyExclusionRule) {
+        Task {
+            do {
+                try await store.upsertExclusionRule(rule)
+                exclusionRules = try await store.allExclusionRules()
+                setStatus("Saved privacy exclusion for “\(rule.pattern)”")
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func deleteExclusionRule(_ rule: PrivacyExclusionRule) {
+        Task {
+            do {
+                try await store.deleteExclusionRule(id: rule.id)
+                exclusionRules = try await store.allExclusionRules()
+            } catch {
+                setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    func searchGlobal(query: String) async -> GlobalSearchResults {
+        (try? await store.search(query: query))
+            ?? GlobalSearchResults(query: query, segments: [], insights: [], captures: [])
+    }
+
+    func exportWeeklyDigestToDownloads(days: Int = 7) {
+        let anchor = selectedDay
+        Task {
+            do {
+                let range: AnalyticsRange = days == 30 ? .month : .week
+                let period = try await store.periodAnalytics(range: range, anchorDay: anchor)
+                let body = ReportGenerator.periodMarkdown(for: period)
+                let filename = "lumen-\(period.dayCount)day-digest-\(Self.isoDayString(anchor)).md"
+                let url = try writeExport(body, filename: filename)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                setStatus("Exported \(url.lastPathComponent)")
+            } catch {
+                setStatus("Export failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func previewRetentionImpact(olderThan days: Int) async -> ActivityStore.RetentionImpact? {
         try? await store.retentionImpact(olderThan: days)
     }
@@ -607,6 +987,7 @@ final class AppState {
                 try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled, let self else { return }
                 self.permissions.refresh()
+                self.checkTimedPauseExpiry()
                 self.rolloverDayIfNeeded()
                 // Only refresh dashboard analytics periodically when the window
                 // is open and showing today (or while active).

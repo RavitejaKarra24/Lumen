@@ -20,6 +20,8 @@ final class BehaviourEngine {
     /// Optional predicate used by the periodic loop to skip background
     /// evaluations while tracking is paused or idle.
     @ObservationIgnored var shouldSkipBackgroundEvaluation: (() -> Bool)?
+    /// Optional predicate indicating an active scheduled calendar meeting.
+    @ObservationIgnored var isInScheduledMeeting: (() -> Bool)?
 
     // Settings
     var warningsEnabled: Bool {
@@ -118,7 +120,12 @@ final class BehaviourEngine {
 
     // MARK: - Focus sessions
 
-    func startFocusSession(title: String? = nil, durationMinutes: Double? = nil) async {
+    func startFocusSession(
+        title: String? = nil,
+        durationMinutes: Double? = nil,
+        projectName: String? = nil,
+        tag: String? = nil
+    ) async {
         guard activeFocusSession == nil, !isStartingFocusSession else { return }
         isStartingFocusSession = true
         defer { isStartingFocusSession = false }
@@ -126,9 +133,13 @@ final class BehaviourEngine {
         let minutes = max(1, durationMinutes ?? defaultFocusMinutes)
         let cleanedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionTitle = cleanedTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "Focus session"
+        let cleanedProject = projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTag = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
         let session = FocusSession(
             title: sessionTitle,
-            plannedDuration: minutes * 60
+            plannedDuration: minutes * 60,
+            projectName: cleanedProject?.isEmpty == true ? nil : cleanedProject,
+            tag: cleanedTag?.isEmpty == true ? nil : cleanedTag
         )
 
         do {
@@ -360,7 +371,7 @@ final class BehaviourEngine {
 
             let streak = focusStreakDays(deepWorkByDay: inputs.deepWorkByDay)
 
-            if triggerWarnings {
+            if triggerWarnings && isInScheduledMeeting?() != true {
                 await maybeEmitDistractionWarning(
                     openSegment: inputs.openSegment,
                     todayDistractMinutes: todayDistract,

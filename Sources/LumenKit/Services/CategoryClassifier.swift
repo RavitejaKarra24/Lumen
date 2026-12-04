@@ -177,8 +177,21 @@ enum CategoryClassifier {
     static func classify(
         bundleIdentifier: String,
         appName: String,
-        domain: String?
+        domain: String?,
+        windowTitle: String = "",
+        rules: [ClassificationRule] = []
     ) -> ActivityCategory {
+        if let matched = rules.first(where: {
+            $0.matches(
+                bundleIdentifier: bundleIdentifier,
+                appName: appName,
+                domain: domain,
+                windowTitle: windowTitle
+            )
+        }) {
+            return matched.category
+        }
+
         if let domain {
             let host = domain.lowercased()
             if learningDomains.contains(host) || learningDomains.contains(stripWWW(host)) {

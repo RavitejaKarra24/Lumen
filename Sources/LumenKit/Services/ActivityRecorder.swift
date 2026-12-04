@@ -24,6 +24,10 @@ final class ActivityRecorder {
     /// churn on a tracker that runs all day.
     var observationInterval: TimeInterval = 30
 
+    /// Optional provider returning the active Calendar meeting title when
+    /// opt-in Calendar awareness is enabled.
+    @ObservationIgnored var activeMeetingTitleProvider: (() -> String?)?
+
     private let store: ActivityStore
     private var timer: Timer?
     private var transitionTask: Task<Void, Never>?
@@ -208,23 +212,56 @@ final class ActivityRecorder {
         lastInputAt: Date,
         open: ActivitySegment?
     ) async throws {
-        let domain = snapshot.isPrivate ? nil : CategoryClassifier.domain(from: snapshot.urlString)
-        let baseCategory = CategoryClassifier.classify(
+        let rawDomain = snapshot.isPrivate ? nil : CategoryClassifier.domain(from: snapshot.urlString)
+        let exclusion = try await store.matchingExclusion(
             bundleIdentifier: snapshot.bundleIdentifier,
             appName: snapshot.appName,
-            domain: domain
+            domain: rawDomain
+        )
+        if exclusion == .ignoreCompletely {
+            if let open {
+                try await store.closeSegment(id: open.id, at: now, minimumDuration: minimumSegmentDuration)
+            }
+            return
+        }
+
+        var effectiveSnapshot = snapshot
+        if exclusion == .appOnly {
+            effectiveSnapshot.isPrivate = true
+            effectiveSnapshot.windowTitle = ""
+            effectiveSnapshot.urlString = nil
+        }
+
+        let domain = effectiveSnapshot.isPrivate ? nil : CategoryClassifier.domain(from: effectiveSnapshot.urlString)
+        let rules = try await store.allClassificationRules()
+        let activeMeeting = activeMeetingTitleProvider?()
+        let baseCategory = CategoryClassifier.classify(
+            bundleIdentifier: effectiveSnapshot.bundleIdentifier,
+            appName: effectiveSnapshot.appName,
+            domain: domain,
+            windowTitle: effectiveSnapshot.windowTitle,
+            rules: rules
         )
 
         if let open {
             if open.isIdle {
                 let resumeAt = max(open.startAt, min(lastInputAt, now))
                 try await store.closeSegment(id: open.id, at: resumeAt, minimumDuration: minimumSegmentDuration)
-                try await insertSegment(snapshot: snapshot, domain: domain, baseCategory: baseCategory, startAt: resumeAt)
+                try await insertSegment(
+                    snapshot: effectiveSnapshot,
+                    domain: domain,
+                    baseCategory: baseCategory,
+                    rules: rules,
+                    activeMeeting: activeMeeting,
+                    startAt: resumeAt
+                )
                 return
-            } else if sameContext(open, snapshot: snapshot) {
+            } else if sameContext(open, snapshot: effectiveSnapshot) {
                 try await Self.recordObservation(
-                    id: open.id, snapshot: snapshot, now: now,
-                    observationInterval: observationInterval, store: store
+                    id: open.id, snapshot: effectiveSnapshot, now: now,
+                    observationInterval: observationInterval,
+                    activeMeeting: activeMeeting,
+                    store: store
                 )
                 return
             } else {
@@ -232,7 +269,14 @@ final class ActivityRecorder {
             }
         }
 
-        try await insertSegment(snapshot: snapshot, domain: domain, baseCategory: baseCategory, startAt: now)
+        try await insertSegment(
+            snapshot: effectiveSnapshot,
+            domain: domain,
+            baseCategory: baseCategory,
+            rules: rules,
+            activeMeeting: activeMeeting,
+            startAt: now
+        )
     }
 
     /// Read live enrichment and apply the touch without an intervening actor
@@ -242,6 +286,7 @@ final class ActivityRecorder {
         snapshot: BrowserInspector.Snapshot,
         now: Date,
         observationInterval: TimeInterval,
+        activeMeeting: String? = nil,
         store: isolated ActivityStore
     ) throws {
         guard var current = try store.segment(id: id), current.isOpen, !current.isIdle else { return }
@@ -256,15 +301,24 @@ final class ActivityRecorder {
         current.urlString = effectiveURL
         current.domain = CategoryClassifier.domain(from: effectiveURL)
         if heartbeatDue { current.lastObservedAt = now }
+        let rules = try store.allClassificationRules()
         current.category = CategoryClassifier.classify(
-            bundleIdentifier: snapshot.bundleIdentifier, appName: snapshot.appName, domain: current.domain
+            bundleIdentifier: snapshot.bundleIdentifier,
+            appName: snapshot.appName,
+            domain: current.domain,
+            windowTitle: current.windowTitle,
+            rules: rules
         )
         let artifact = try store.content(for: id)
         // Compare normalized URLs so fragment/UTM changes do not discard
         // already-captured content and revert classification.
         let urlsMatch = Self.normalizedTrackingURL(artifact?.urlString) == Self.normalizedTrackingURL(effectiveURL)
         let contentText = artifact?.status == .ready && urlsMatch ? artifact?.text : nil
-        let classified = SessionClassifier.classify(current, contentText: contentText, extractTopics: false)
+        var classified = SessionClassifier.classify(current, contentText: contentText, extractTopics: false, rules: rules)
+        if activeMeeting != nil {
+            classified.kind = .meeting
+            classified.category = .communication
+        }
         try store.applyRecordingTouch(
             id: id, windowTitle: current.windowTitle, urlString: current.urlString,
             domain: current.domain, lastObservedAt: current.lastObservedAt,
@@ -276,6 +330,8 @@ final class ActivityRecorder {
         snapshot: BrowserInspector.Snapshot,
         domain: String?,
         baseCategory: ActivityCategory,
+        rules: [ClassificationRule],
+        activeMeeting: String?,
         startAt: Date
     ) async throws {
         var segment = ActivitySegment(
@@ -288,7 +344,17 @@ final class ActivityRecorder {
             isIdle: false,
             category: baseCategory
         )
-        let classified = SessionClassifier.classify(segment, extractTopics: false)
+        var classified = SessionClassifier.classify(segment, extractTopics: false, rules: rules)
+        if let activeMeeting, !activeMeeting.isEmpty {
+            classified.kind = .meeting
+            classified.category = .communication
+            if !segment.tags.contains("meeting") {
+                segment.tags.append("meeting")
+            }
+            if segment.notes.isEmpty {
+                segment.notes = "Calendar: \(activeMeeting)"
+            }
+        }
         segment.category = classified.category
         segment.sessionKind = classified.kind
         segment.topics = classified.topics

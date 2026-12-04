@@ -166,6 +166,8 @@ actor BackupService {
     static let folderName = "Lumen Backups"
     static let currentName = "Lumen Backup.zip"
     static let previousName = "Lumen Backup (previous).zip"
+    static let encryptedCurrentName = "Lumen Backup.\(BackupCrypto.fileExtension)"
+    static let encryptedPreviousName = "Lumen Backup (previous).\(BackupCrypto.fileExtension)"
     static let legacyPattern = #"^Lumen-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[0-9A-Fa-f-]{36}\.zip$"#
     private static let stagedOldPreviousName = ".\(previousName).old"
 
@@ -222,7 +224,8 @@ actor BackupService {
         store: ActivityStore,
         destination: URL,
         liveDirectory: URL? = nil,
-        seriesName: String? = nil
+        seriesName: String? = nil,
+        passphrase: String? = nil
     ) async throws -> URL {
         guard !isBusy else { throw BackupError.busy }
         isBusy = true
@@ -243,13 +246,35 @@ actor BackupService {
         // Verify the snapshot passes Lumen's own restore validator BEFORE publishing.
         try ActivityStore.validateBackup(at: snapshot)
 
-        let localArchive = temporary.appendingPathComponent("backup.zip")
-        try Self.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "--norsrc", snapshot.path, localArchive.path])
-        try Self.run("/usr/bin/unzip", ["-tqq", localArchive.path])
+        let localZip = temporary.appendingPathComponent("backup.zip")
+        try Self.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "--norsrc", snapshot.path, localZip.path])
+        try Self.run("/usr/bin/unzip", ["-tqq", localZip.path])
+
+        let cleanedPass = passphrase?.trimmingCharacters(in: .newlines)
+        let isEncrypted = cleanedPass != nil && !cleanedPass!.isEmpty
+        let localArchive: URL
+        if let pass = cleanedPass, !pass.isEmpty {
+            let plainData = try Data(contentsOf: localZip)
+            let encryptedData = try BackupCrypto.encrypt(plainData, passphrase: pass)
+            // Verify round-trip decryption before touching the destination folder.
+            let verifiedPlain = try BackupCrypto.decrypt(encryptedData, passphrase: pass)
+            guard verifiedPlain == plainData else { throw BackupError.archiveFailed }
+            let encURL = temporary.appendingPathComponent("backup.\(BackupCrypto.fileExtension)")
+            try encryptedData.write(to: encURL, options: [.atomic])
+            localArchive = encURL
+        } else {
+            localArchive = localZip
+        }
 
         let gateKey = BlockingWorkGate.key(for: destination)
         return try await gate.run(key: gateKey, timeout: destinationTimeout) {
-            try Self.publish(localArchive, to: destination, liveDirectory: resolvedLive, seriesName: series)
+            try Self.publish(
+                localArchive,
+                to: destination,
+                liveDirectory: resolvedLive,
+                seriesName: series,
+                isEncrypted: isEncrypted
+            )
         }
     }
 
@@ -259,7 +284,8 @@ actor BackupService {
         _ localArchive: URL,
         to destination: URL,
         liveDirectory: URL,
-        seriesName: String
+        seriesName: String,
+        isEncrypted: Bool
     ) throws -> URL {
         let fm = FileManager.default
         let resolvedDestination = GoogleDriveLocator.resolveDriveDestination(destination)
@@ -273,10 +299,12 @@ actor BackupService {
         }
         try fm.createDirectory(at: seriesFolder, withIntermediateDirectories: true)
 
-        let current = seriesFolder.appendingPathComponent(currentName)
-        let previous = seriesFolder.appendingPathComponent(previousName)
-        let stagedOldPrevious = seriesFolder.appendingPathComponent(stagedOldPreviousName)
-        let partial = seriesFolder.appendingPathComponent(".\(currentName).partial-\(UUID().uuidString)")
+        let targetCurrentName = isEncrypted ? encryptedCurrentName : currentName
+        let targetPreviousName = isEncrypted ? encryptedPreviousName : previousName
+        let current = seriesFolder.appendingPathComponent(targetCurrentName)
+        let previous = seriesFolder.appendingPathComponent(targetPreviousName)
+        let stagedOldPrevious = seriesFolder.appendingPathComponent(".\(targetPreviousName).old")
+        let partial = seriesFolder.appendingPathComponent(".\(targetCurrentName).partial-\(UUID().uuidString)")
 
         // Recover an interrupted previous rotation if needed.
         if !fm.fileExists(atPath: previous.path), fm.fileExists(atPath: stagedOldPrevious.path) {
@@ -288,7 +316,11 @@ actor BackupService {
         defer { try? fm.removeItem(at: partial) }
         try fm.copyItem(at: localArchive, to: partial)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
-        try run("/usr/bin/unzip", ["-tqq", partial.path])
+        if !isEncrypted {
+            try run("/usr/bin/unzip", ["-tqq", partial.path])
+        } else {
+            guard BackupCrypto.isEncryptedFile(partial) else { throw BackupError.archiveFailed }
+        }
 
         try rotateInPlace(
             partial: partial,
@@ -386,6 +418,38 @@ enum BackupRestore {
         try fm.copyItem(at: root, to: temporary)
         try ActivityStore.validateBackup(at: temporary)
         try fm.moveItem(at: temporary, to: pending)
+    }
+
+    static func stageEncrypted(
+        from encryptedFile: URL,
+        passphrase: String,
+        live: URL = ActivityStore.defaultDirectory
+    ) throws {
+        let fm = FileManager.default
+        let encryptedData = try Data(contentsOf: encryptedFile)
+        let zipData = try BackupCrypto.decrypt(encryptedData, passphrase: passphrase)
+
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("lumen-decrypt-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let zipURL = tempDir.appendingPathComponent("decrypted.zip")
+        try zipData.write(to: zipURL, options: [.atomic])
+        let extractDir = tempDir.appendingPathComponent("extracted", isDirectory: true)
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-x", "-k", zipURL.path, extractDir.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw BackupError.invalidBackup }
+
+        let lumenDir = extractDir.appendingPathComponent("Lumen", isDirectory: true)
+        let sourceDir = fm.fileExists(atPath: lumenDir.path) ? lumenDir : extractDir
+        try stage(from: sourceDir, live: live)
     }
 
     static func cancelPending(live: URL = ActivityStore.defaultDirectory) throws {

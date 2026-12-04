@@ -55,10 +55,29 @@ enum SessionClassifier {
     static func classify(
         _ segment: ActivitySegment,
         contentText: String? = nil,
-        extractTopics: Bool = true
+        extractTopics: Bool = true,
+        rules: [ClassificationRule] = []
     ) -> (kind: SessionKind, topics: [String], category: ActivityCategory) {
         if segment.isIdle {
             return (.idle, [], segment.category)
+        }
+
+        if let matched = rules.first(where: {
+            $0.matches(
+                bundleIdentifier: segment.bundleIdentifier,
+                appName: segment.appName,
+                domain: segment.domain,
+                windowTitle: segment.windowTitle
+            )
+        }) {
+            let resolvedKind = matched.sessionKind ?? defaultKind(for: matched.category, duration: segment.duration)
+            guard extractTopics else {
+                return (resolvedKind, segment.topics, matched.category)
+            }
+            let topicSources = [segment.windowTitle, segment.notes, segment.domain ?? "", contentText ?? ""]
+                + segment.tags
+            let topics = TopicExtractor.extract(from: topicSources, limit: 6)
+            return (resolvedKind, topics, matched.category)
         }
 
         let title = segment.windowTitle.lowercased()
@@ -193,5 +212,18 @@ enum SessionClassifier {
     private static func looksEducational(title: String, content: String?) -> Bool {
         let blob = (title + " " + (content ?? "")).lowercased()
         return matchesAny(blob, regexes: educationalRegexes)
+    }
+
+    private static func defaultKind(for category: ActivityCategory, duration: TimeInterval) -> SessionKind {
+        switch category {
+        case .coding: duration >= 5 * 60 ? .deepWork : .creation
+        case .design: .creation
+        case .learning: .learning
+        case .browsing: .research
+        case .communication: .communication
+        case .productivity, .system: .admin
+        case .entertainment, .media: .distraction
+        case .other: .unknown
+        }
     }
 }

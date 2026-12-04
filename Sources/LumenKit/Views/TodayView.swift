@@ -1,7 +1,15 @@
+import Charts
 import SwiftUI
 
 struct TodayView: View {
     @Environment(AppState.self) private var appState
+    @State private var hoveredHour: Int?
+    @State private var hoveredDay: Date?
+    @State private var showCustomFocusSheet = false
+
+    private var isSingleDay: Bool {
+        appState.selectedRange == .day
+    }
 
     var body: some View {
         @Bindable var appState = appState
@@ -9,22 +17,49 @@ struct TodayView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if let analytics = appState.analytics {
+            if let analytics = appState.analytics, let period = appState.periodAnalytics {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        metrics(analytics)
-                        HStack(alignment: .top, spacing: 20) {
-                            categoriesCard(analytics)
-                            focusCard(analytics)
+                    VStack(alignment: .leading, spacing: 22) {
+                        metrics(analytics: analytics, period: period)
+
+                        if isSingleDay {
+                            hourlyChartCard(analytics)
+                        } else {
+                            periodTrendChartCard(period)
                         }
-                        deepWorkCard(analytics)
-                        appsCard(analytics)
-                        sitesCard(analytics)
-                        if Calendar.current.isDateInToday(appState.selectedDay) {
+
+                        HStack(alignment: .top, spacing: 20) {
+                            categoriesCard(
+                                categories: isSingleDay ? analytics.categoryUsages : period.categoryUsages,
+                                totalActive: isSingleDay ? analytics.activeDuration : period.activeDuration
+                            )
+                            focusCard(
+                                score: isSingleDay ? analytics.focusScore : period.averageFocusScore,
+                                topApp: isSingleDay ? analytics.topAppName : period.topAppName,
+                                topSite: isSingleDay ? analytics.topDomain : period.topDomain,
+                                baseline: isSingleDay ? period.sevenDayBaseline : nil
+                            )
+                        }
+
+                        if isSingleDay {
+                            deepWorkCard(analytics)
+                        }
+
+                        appsCard(
+                            apps: isSingleDay ? analytics.appUsages : period.appUsages,
+                            totalActive: isSingleDay ? analytics.activeDuration : period.activeDuration
+                        )
+                        sitesCard(
+                            sites: isSingleDay ? analytics.domainUsages : period.domainUsages
+                        )
+
+                        if isSingleDay && Calendar.current.isDateInToday(appState.selectedDay) {
                             behaviourTeaser
                         }
-                        intelligenceTeaser
-                        if Calendar.current.isDateInToday(appState.selectedDay) {
+                        if isSingleDay {
+                            intelligenceTeaser
+                        }
+                        if isSingleDay && Calendar.current.isDateInToday(appState.selectedDay) {
                             liveCard
                         }
                     }
@@ -35,21 +70,23 @@ struct TodayView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle("Today")
+        .navigationTitle(isSingleDay ? "Today" : appState.selectedRange.displayName)
+        .sheet(isPresented: $showCustomFocusSheet) {
+            CustomFocusSheet()
+        }
         .toolbar {
             ToolbarItemGroup {
-                DayPickerBar(day: $appState.selectedDay) { date in
-                    appState.selectDay(date)
+                AnalyticsRangePicker()
+                if appState.selectedRange != .custom {
+                    DayPickerBar(day: $appState.selectedDay) { date in
+                        appState.selectDay(date)
+                    }
                 }
                 Button {
-                    Task {
-                        if appState.behaviour.activeFocusSession == nil {
-                            await appState.behaviour.startFocusSession(
-                                title: appState.behaviour.snapshot?.recommendations.first?.title
-                            )
-                        } else {
-                            appState.selectedSidebar = .behaviour
-                        }
+                    if appState.behaviour.activeFocusSession == nil {
+                        showCustomFocusSheet = true
+                    } else {
+                        appState.selectedSidebar = .behaviour
                     }
                 } label: {
                     Label(
@@ -72,7 +109,7 @@ struct TodayView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(dayTitle)
+                Text(headerTitle)
                     .font(.largeTitle.weight(.semibold))
                 Text(subtitle)
                     .foregroundStyle(.secondary)
@@ -88,7 +125,11 @@ struct TodayView: View {
         .padding(.vertical, 16)
     }
 
-    private var dayTitle: String {
+    private var headerTitle: String {
+        if !isSingleDay, let period = appState.periodAnalytics {
+            let endInclusive = Calendar.current.date(byAdding: .day, value: -1, to: period.rangeEnd) ?? period.rangeStart
+            return "\(period.rangeStart.formatted(date: .abbreviated, time: .omitted)) – \(endInclusive.formatted(date: .abbreviated, time: .omitted))"
+        }
         if Calendar.current.isDateInToday(appState.selectedDay) {
             return "Today"
         }
@@ -99,7 +140,13 @@ struct TodayView: View {
     }
 
     private var subtitle: String {
+        if let until = appState.pausedUntil, appState.isTrackingPaused {
+            return "Tracking paused until \(until.formatted(date: .omitted, time: .shortened))"
+        }
         if appState.recorder.isRunning {
+            if let meeting = appState.calendar.activeMeetingTitle {
+                return "In meeting: \(meeting)"
+            }
             if appState.recorder.isCurrentlyIdle {
                 return "You’re idle · tracking continues when you return"
             }
@@ -111,62 +158,275 @@ struct TodayView: View {
         return "Tracking paused"
     }
 
-    private func metrics(_ analytics: DayAnalytics) -> some View {
-        LazyVGrid(
+    private func metrics(analytics: DayAnalytics, period: PeriodAnalytics) -> some View {
+        let active = isSingleDay ? analytics.activeDuration : period.activeDuration
+        let idle = isSingleDay ? analytics.idleDuration : period.idleDuration
+        let deep = isSingleDay ? analytics.deepWorkDuration : period.deepWorkDuration
+        let switches = isSingleDay ? analytics.contextSwitches : period.contextSwitches
+        let baseline = isSingleDay ? period.sevenDayBaseline : nil
+
+        let activeSubtitle: String = {
+            if let pct = baseline?.activeDeltaPercent(current: active) {
+                let sign = pct >= 0 ? "+" : ""
+                return "\(sign)\(pct)% vs \(baseline!.sampleDays)d avg"
+            }
+            return isSingleDay ? "Total active computer time" : "Across \(period.dayCount) days"
+        }()
+
+        let deepSubtitle: String = {
+            if isSingleDay, appState.behaviour.activeFocusSession != nil {
+                return "\(DurationFormat.clock(appState.behaviour.focusRemainingSeconds)) remaining"
+            }
+            if let pct = baseline?.deepWorkDeltaPercent(current: deep) {
+                let sign = pct >= 0 ? "+" : ""
+                return "\(sign)\(pct)% vs \(baseline!.sampleDays)d avg"
+            }
+            return "Automatic + focus sessions"
+        }()
+
+        return LazyVGrid(
             columns: [GridItem(.adaptive(minimum: 160), spacing: 14)],
             spacing: 14
         ) {
             MetricCard(
                 title: "Active",
-                value: DurationFormat.compact(analytics.activeDuration),
-                subtitle: "Total active computer time",
+                value: DurationFormat.compact(active),
+                subtitle: activeSubtitle,
                 symbol: "bolt.fill",
                 accent: .orange
             )
             MetricCard(
                 title: "Idle",
-                value: DurationFormat.compact(analytics.idleDuration),
+                value: DurationFormat.compact(idle),
                 subtitle: "Away from keyboard",
                 symbol: "moon.zzz.fill",
                 accent: .indigo
             )
             MetricCard(
                 title: "Deep work",
-                value: DurationFormat.compact(analytics.deepWorkDuration),
-                subtitle: appState.behaviour.activeFocusSession == nil
-                    ? "Automatic + focus sessions"
-                    : "\(DurationFormat.clock(appState.behaviour.focusRemainingSeconds)) remaining",
+                value: DurationFormat.compact(deep),
+                subtitle: deepSubtitle,
                 symbol: "brain.head.profile",
                 accent: .blue
             )
             MetricCard(
                 title: "Switches",
-                value: "\(analytics.contextSwitches)",
-                subtitle: "App context changes",
+                value: "\(switches)",
+                subtitle: isSingleDay ? "App context changes" : "Total context changes",
                 symbol: "arrow.left.arrow.right",
                 accent: .pink
             )
         }
     }
 
-    private func categoriesCard(_ analytics: DayAnalytics) -> some View {
+    // MARK: - Interactive Swift Charts
+
+    private func hourlyChartCard(_ analytics: DayAnalytics) -> some View {
+        let buckets = AnalyticsService.hourlyRollups(for: analytics)
+        let selectedBucket = hoveredHour.flatMap { h in buckets.first { $0.hour == h } }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Hourly rhythm", systemImage: "chart.bar.xaxis")
+                    .font(.headline)
+                Spacer()
+                if let bucket = selectedBucket {
+                    HStack(spacing: 10) {
+                        Text(WeeklyPatternAnalyzer.formatHour(bucket.hour))
+                            .font(.caption.weight(.semibold))
+                        Text("Active \(DurationFormat.compact(bucket.activeDuration))")
+                            .foregroundStyle(.secondary)
+                        Text("Focused \(DurationFormat.compact(bucket.focusedDuration))")
+                            .foregroundStyle(.blue)
+                        if bucket.distractionDuration > 0 {
+                            Text("Distract \(DurationFormat.compact(bucket.distractionDuration))")
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                } else {
+                    Text("Hover or drag across bars to inspect")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Chart {
+                ForEach(buckets) { bucket in
+                    let focusedMin = bucket.focusedDuration / 60
+                    let distractMin = bucket.distractionDuration / 60
+                    let otherMin = max(0, (bucket.activeDuration - bucket.focusedDuration - bucket.distractionDuration) / 60)
+
+                    BarMark(
+                        x: .value("Hour", bucket.hour),
+                        y: .value("Minutes", focusedMin)
+                    )
+                    .foregroundStyle(Color.blue.gradient)
+                    .cornerRadius(2)
+
+                    BarMark(
+                        x: .value("Hour", bucket.hour),
+                        y: .value("Minutes", otherMin)
+                    )
+                    .foregroundStyle(Color.secondary.opacity(0.35))
+                    .cornerRadius(2)
+
+                    BarMark(
+                        x: .value("Hour", bucket.hour),
+                        y: .value("Minutes", distractMin)
+                    )
+                    .foregroundStyle(Color.red.opacity(0.75))
+                    .cornerRadius(2)
+                }
+                if let hoveredHour {
+                    RuleMark(x: .value("Selected", hoveredHour))
+                        .foregroundStyle(Color.primary.opacity(0.25))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+            }
+            .chartXScale(domain: 0...23)
+            .chartXAxis {
+                AxisMarks(values: [0, 3, 6, 9, 12, 15, 18, 21]) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let h = value.as(Int.self) {
+                            Text(WeeklyPatternAnalyzer.formatHour(h))
+                                .font(.caption2)
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let m = value.as(Double.self) {
+                            Text("\(Int(m))m").font(.caption2)
+                        }
+                    }
+                }
+            }
+            .chartXSelection(value: $hoveredHour)
+            .frame(height: 150)
+
+            HStack(spacing: 14) {
+                legendDot(color: .blue, label: "Focused")
+                legendDot(color: .secondary.opacity(0.5), label: "Other active")
+                legendDot(color: .red.opacity(0.75), label: "Distraction")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .lumenCard()
+    }
+
+    private func periodTrendChartCard(_ period: PeriodAnalytics) -> some View {
+        let selectedRollup: DailyRollup? = hoveredDay.flatMap { day in
+            period.dailyRollups.first { Calendar.current.isDate($0.dayStart, inSameDayAs: day) }
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Daily trend (\(period.dayCount) days)", systemImage: "chart.xyaxis.line")
+                    .font(.headline)
+                Spacer()
+                if let rollup = selectedRollup {
+                    HStack(spacing: 10) {
+                        Text(rollup.dayStart.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))
+                            .font(.caption.weight(.semibold))
+                        Text("Active \(DurationFormat.compact(rollup.activeDuration))")
+                            .foregroundStyle(.secondary)
+                        Text("Deep \(DurationFormat.compact(rollup.deepWorkDuration))")
+                            .foregroundStyle(.blue)
+                        Text("Focus \(Int(rollup.focusScore.rounded()))")
+                            .foregroundStyle(.orange)
+                    }
+                    .font(.caption.monospacedDigit())
+                } else {
+                    Text("Click or drag to inspect daily totals")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Chart {
+                ForEach(period.dailyRollups) { day in
+                    let deepHours = day.deepWorkDuration / 3600
+                    let otherHours = max(0, (day.activeDuration - day.deepWorkDuration) / 3600)
+
+                    BarMark(
+                        x: .value("Day", day.dayStart, unit: .day),
+                        y: .value("Hours", deepHours)
+                    )
+                    .foregroundStyle(Color.blue.gradient)
+                    .cornerRadius(3)
+
+                    BarMark(
+                        x: .value("Day", day.dayStart, unit: .day),
+                        y: .value("Hours", otherHours)
+                    )
+                    .foregroundStyle(Color.orange.opacity(0.45))
+                    .cornerRadius(3)
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let h = value.as(Double.self) {
+                            Text(String(format: "%.0fh", h)).font(.caption2)
+                        }
+                    }
+                }
+            }
+            .chartXSelection(value: $hoveredDay)
+            .frame(height: 170)
+
+            HStack(spacing: 14) {
+                legendDot(color: .blue, label: "Deep work")
+                legendDot(color: .orange.opacity(0.55), label: "Other active")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .lumenCard()
+    }
+
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+        }
+    }
+
+    // MARK: - Cards with Interactive Drill-Downs
+
+    private func categoriesCard(categories: [CategoryUsage], totalActive: TimeInterval) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Categories")
                 .font(.headline)
-            if analytics.categoryUsages.isEmpty {
+            if categories.isEmpty {
                 Text("No data yet — keep working and Lumen will fill this in.")
                     .foregroundStyle(.secondary)
                     .font(.callout)
             } else {
-                ForEach(analytics.categoryUsages.prefix(6)) { item in
-                    UsageBarRow(
-                        title: item.category.displayName,
-                        subtitle: nil,
-                        duration: item.duration,
-                        total: max(analytics.activeDuration, 1),
-                        symbol: item.category.symbolName,
-                        color: item.category.color
-                    )
+                ForEach(categories.prefix(6)) { item in
+                    Button {
+                        appState.drillDownToTimeline(category: item.category)
+                    } label: {
+                        UsageBarRow(
+                            title: item.category.displayName,
+                            subtitle: nil,
+                            duration: item.duration,
+                            total: max(totalActive, 1),
+                            symbol: item.category.symbolName,
+                            color: item.category.color
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(item.category.displayName) sessions in Timeline")
                 }
             }
         }
@@ -175,19 +435,26 @@ struct TodayView: View {
         .lumenCard()
     }
 
-    private func focusCard(_ analytics: DayAnalytics) -> some View {
-        VStack(spacing: 16) {
-            Text("Focus score")
-                .font(.headline)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            FocusRing(score: analytics.focusScore)
-            Text(focusBlurb(analytics.focusScore))
+    private func focusCard(score: Double, topApp: String, topSite: String, baseline: BaselineComparison?) -> some View {
+        VStack(spacing: 14) {
+            HStack {
+                Text(isSingleDay ? "Focus score" : "Avg focus score")
+                    .font(.headline)
+                Spacer()
+                if let baseline {
+                    let delta = baseline.focusScoreDelta(current: score)
+                    let sign = delta >= 0 ? "+" : ""
+                    DeltaBadge(text: "\(sign)\(delta) vs \(baseline.sampleDays)d", isPositive: delta >= 0)
+                }
+            }
+            FocusRing(score: score)
+            Text(focusBlurb(score))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             VStack(alignment: .leading, spacing: 6) {
-                labeled("Top app", analytics.topAppName)
-                labeled("Top site", analytics.topDomain)
+                labeled("Top app", topApp)
+                labeled("Top site", topSite)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -243,7 +510,7 @@ struct TodayView: View {
         "\(TimeFormat.hm(block.start)) – \(TimeFormat.hm(block.end))"
     }
 
-    private func appsCard(_ analytics: DayAnalytics) -> some View {
+    private func appsCard(apps: [AppUsage], totalActive: TimeInterval) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Top apps")
@@ -252,19 +519,46 @@ struct TodayView: View {
                 Button("See all") { appState.selectedSidebar = .apps }
                     .buttonStyle(.borderless)
             }
-            if analytics.appUsages.isEmpty {
+            if apps.isEmpty {
                 Text("No apps yet.")
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(analytics.appUsages.prefix(5)) { app in
-                    UsageBarRow(
-                        title: app.appName,
-                        subtitle: app.category.displayName,
-                        duration: app.duration,
-                        total: max(analytics.activeDuration, 1),
-                        symbol: "app.fill",
-                        color: app.category.color
-                    )
+                ForEach(apps.prefix(5)) { app in
+                    Button {
+                        appState.drillDownToTimeline(appName: app.appName, bundleIdentifier: app.bundleIdentifier)
+                    } label: {
+                        HStack(spacing: 10) {
+                            AppIconView(bundleIdentifier: app.bundleIdentifier, category: app.category, size: 22)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(app.appName)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(app.category.displayName)
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                    Spacer()
+                                    Text(DurationFormat.compact(app.duration))
+                                        .font(.callout.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                GeometryReader { geo in
+                                    let ratio = min(1, max(0, app.duration / max(totalActive, 1)))
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.primary.opacity(0.06))
+                                        Capsule()
+                                            .fill(app.category.color.gradient)
+                                            .frame(width: max(4, geo.size.width * ratio))
+                                    }
+                                }
+                                .frame(height: 5)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(app.appName) sessions in Timeline")
                 }
             }
         }
@@ -272,7 +566,7 @@ struct TodayView: View {
         .lumenCard()
     }
 
-    private func sitesCard(_ analytics: DayAnalytics) -> some View {
+    private func sitesCard(sites: [DomainUsage]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Top websites")
@@ -281,20 +575,26 @@ struct TodayView: View {
                 Button("See all") { appState.selectedSidebar = .websites }
                     .buttonStyle(.borderless)
             }
-            if analytics.domainUsages.isEmpty {
+            if sites.isEmpty {
                 Text("No websites yet. Grant Accessibility so Lumen can read browser URLs.")
                     .foregroundStyle(.secondary)
                     .font(.callout)
             } else {
-                ForEach(analytics.domainUsages.prefix(5)) { site in
-                    UsageBarRow(
-                        title: site.domain,
-                        subtitle: site.visitsLabel,
-                        duration: site.duration,
-                        total: max(analytics.domainUsages.first?.duration ?? 1, 1),
-                        symbol: "globe",
-                        color: .cyan
-                    )
+                ForEach(sites.prefix(5)) { site in
+                    Button {
+                        appState.drillDownToTimeline(domain: site.domain)
+                    } label: {
+                        UsageBarRow(
+                            title: site.domain,
+                            subtitle: site.visitsLabel,
+                            duration: site.duration,
+                            total: max(sites.first?.duration ?? 1, 1),
+                            symbol: "globe",
+                            color: .cyan
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(site.domain) visits in Timeline")
                 }
             }
         }
@@ -388,9 +688,10 @@ struct TodayView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Live")
                 .font(.headline)
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 statusPill
                 if let snap = appState.recorder.currentSnapshot {
+                    AppIconView(bundleIdentifier: snap.bundleIdentifier, size: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(snap.appName).font(.body.weight(.medium))
                         if let url = snap.urlString {
@@ -453,6 +754,89 @@ struct TodayView: View {
         case 40..<60: return "Attention is split. Try longer single-app blocks."
         case 1..<40: return "Lots of shallow time. Protect a focus block next."
         default: return "Start working and your score will appear."
+        }
+    }
+}
+
+/// Modal launcher for a custom focus session (custom title, duration, project, tag).
+struct CustomFocusSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title = ""
+    @State private var durationMinutes = 25.0
+    @State private var selectedProject = ""
+    @State private var tag = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Start focus session", systemImage: "timer")
+                .font(.title2.weight(.semibold))
+
+            TextField("What are you focusing on?", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Duration")
+                    Spacer()
+                    Text("\(Int(durationMinutes)) min")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach([15.0, 25.0, 45.0, 60.0, 90.0], id: \.self) { preset in
+                        Button("\(Int(preset))m") {
+                            durationMinutes = preset
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(durationMinutes == preset ? .blue : .secondary)
+                    }
+                }
+                Slider(value: $durationMinutes, in: 5...180, step: 5)
+            }
+
+            if !appState.behaviour.projects.isEmpty {
+                Picker("Project (optional)", selection: $selectedProject) {
+                    Text("None").tag("")
+                    ForEach(appState.behaviour.projects) { project in
+                        Text(project.name).tag(project.name)
+                    }
+                }
+            }
+
+            TextField("Tag (optional)", text: $tag)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Start") {
+                    appState.behaviour.defaultFocusMinutes = durationMinutes
+                    let chosenTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let project = selectedProject.isEmpty ? nil : selectedProject
+                    let chosenTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        await appState.behaviour.startFocusSession(
+                            title: chosenTitle.isEmpty ? nil : chosenTitle,
+                            durationMinutes: durationMinutes,
+                            projectName: project,
+                            tag: chosenTag.isEmpty ? nil : chosenTag
+                        )
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
+        .onAppear {
+            durationMinutes = appState.behaviour.defaultFocusMinutes
+            if title.isEmpty {
+                title = appState.behaviour.snapshot?.recommendations.first?.title ?? ""
+            }
         }
     }
 }

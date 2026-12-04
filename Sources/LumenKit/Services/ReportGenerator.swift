@@ -325,4 +325,78 @@ enum ReportGenerator {
             topDomain: analytics.topDomain
         )
     }
+
+    static func periodMarkdown(for period: PeriodAnalytics, now: Date = .now) -> String {
+        let endInclusive = Calendar.current.date(byAdding: .day, value: -1, to: period.rangeEnd) ?? period.rangeStart
+        let startStr = period.rangeStart.formatted(date: .abbreviated, time: .omitted)
+        let endStr = endInclusive.formatted(date: .abbreviated, time: .omitted)
+
+        var lines: [String] = []
+        lines.append("# Lumen \(period.dayCount)-Day Digest")
+        lines.append("")
+        lines.append("**\(startStr) – \(endStr)**")
+        lines.append("")
+        lines.append("Generated \(now.formatted(.iso8601))")
+        lines.append("")
+        lines.append("## Summary")
+        lines.append("")
+        lines.append("| Metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append("| Active time | \(DurationFormat.compact(period.activeDuration)) |")
+        lines.append("| Deep work | \(DurationFormat.compact(period.deepWorkDuration)) |")
+        lines.append("| Distraction | \(DurationFormat.compact(period.distractionDuration)) |")
+        lines.append("| Average focus score | \(String(format: "%.0f", period.averageFocusScore))/100 |")
+        lines.append("| Context switches | \(period.contextSwitches) |")
+        lines.append("| Top app | \(escapeMarkdownTableCell(period.topAppName)) |")
+        lines.append("| Top website | \(escapeMarkdownTableCell(period.topDomain)) |")
+        lines.append("")
+
+        lines.append("## Day-by-Day")
+        lines.append("")
+        lines.append("| Date | Active | Deep work | Distraction | Focus |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for day in period.dailyRollups {
+            let label = day.dayStart.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+            lines.append(
+                "| \(label) | \(DurationFormat.compact(day.activeDuration)) | \(DurationFormat.compact(day.deepWorkDuration)) | \(DurationFormat.compact(day.distractionDuration)) | \(String(format: "%.0f", day.focusScore)) |"
+            )
+        }
+        lines.append("")
+
+        if !period.categoryUsages.isEmpty {
+            lines.append("## Categories")
+            lines.append("")
+            lines.append("| Category | Time | Share |")
+            lines.append("| --- | --- | --- |")
+            for item in period.categoryUsages {
+                let share = period.activeDuration > 0 ? (item.duration / period.activeDuration) * 100 : 0
+                lines.append("| \(item.category.displayName) | \(DurationFormat.compact(item.duration)) | \(String(format: "%.0f%%", share)) |")
+            }
+            lines.append("")
+        }
+
+        if !period.appUsages.isEmpty {
+            lines.append("## Top Apps")
+            lines.append("")
+            lines.append("| App | Category | Time |")
+            lines.append("| --- | --- | --- |")
+            for app in period.appUsages.prefix(15) {
+                lines.append("| \(escapeMarkdownTableCell(app.appName)) | \(app.category.displayName) | \(DurationFormat.compact(app.duration)) |")
+            }
+            lines.append("")
+        }
+
+        if !period.domainUsages.isEmpty {
+            lines.append("## Top Websites")
+            lines.append("")
+            lines.append("| Website | Visits | Time |")
+            lines.append("| --- | --- | --- |")
+            for site in period.domainUsages.prefix(15) {
+                lines.append("| \(escapeMarkdownTableCell(site.domain)) | \(site.visitCount) | \(DurationFormat.compact(site.duration)) |")
+            }
+            lines.append("")
+        }
+
+        return lines.joined(separator: "\n")
+    }
 }

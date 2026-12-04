@@ -20,6 +20,7 @@ struct ActivitySegment: Identifiable, Codable, Hashable, Sendable {
     var topics: [String]
     var contentStatusRaw: String?
     var contentSummary: String?
+    var isManual: Bool
 
     init(
         id: UUID = UUID(),
@@ -38,7 +39,8 @@ struct ActivitySegment: Identifiable, Codable, Hashable, Sendable {
         sessionKind: SessionKind = .unknown,
         topics: [String] = [],
         contentStatus: ContentStatus = .none,
-        contentSummary: String? = nil
+        contentSummary: String? = nil,
+        isManual: Bool = false
     ) {
         self.id = id
         self.startAt = startAt
@@ -57,6 +59,7 @@ struct ActivitySegment: Identifiable, Codable, Hashable, Sendable {
         self.topics = topics
         self.contentStatusRaw = contentStatus == .none ? nil : contentStatus.rawValue
         self.contentSummary = contentSummary
+        self.isManual = isManual
     }
 
     init(from decoder: Decoder) throws {
@@ -78,6 +81,7 @@ struct ActivitySegment: Identifiable, Codable, Hashable, Sendable {
         topics = try c.decodeIfPresent([String].self, forKey: .topics) ?? []
         contentStatusRaw = try c.decodeIfPresent(String.self, forKey: .contentStatusRaw)
         contentSummary = try c.decodeIfPresent(String.self, forKey: .contentSummary)
+        isManual = try c.decodeIfPresent(Bool.self, forKey: .isManual) ?? false
     }
 
     var category: ActivityCategory {

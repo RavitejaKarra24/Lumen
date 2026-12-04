@@ -15,6 +15,7 @@ await runNoteDraftTests()
 await runLoginItemTests()
 await runBackupTests()
 await runAuditFixesTests()
+await runFeatureUpgradeTests()
 
 print("Lumen test harness: \(passedCount) passed, \(failedCount) failed.")
 exit(failedCount == 0 ? 0 : 1)

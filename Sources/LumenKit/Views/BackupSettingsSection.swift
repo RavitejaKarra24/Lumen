@@ -2,13 +2,17 @@ import SwiftUI
 
 struct BackupSettingsSection: View {
     @Environment(AppState.self) private var appState
+    @State private var showPassphraseSheet = false
+    @State private var passphraseDraft = ""
+    @State private var passphraseConfirm = ""
+    @State private var passphraseError: String?
 
     var body: some View {
         @Bindable var backups = appState.backups
 
-        Section("Google Drive Backup") {
+        Section("Google Drive & Folder Backup") {
             Text(
-                "Lumen keeps one up-to-date backup of all your data in your Google Drive folder, and Google Drive for desktop uploads it to your account whenever you’re online. Live data stays on this Mac."
+                "Lumen keeps one up-to-date backup of all your data in your Google Drive folder (or any folder you choose). Live data stays on this Mac."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -58,17 +62,43 @@ struct BackupSettingsSection: View {
                 LabeledContent("Status") { status(backups) }
             }
 
-            Text(
-                "Each Mac saves to its own subfolder inside \(BackupService.folderName), keeping \(BackupService.currentName) and \(BackupService.previousName) so multiple Macs sharing Google Drive never overwrite each other. Backups include activity, tags, reports, goals, and captured content; preferences are stored separately."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            Text(
-                "ZIP backups are not encrypted and contain private browsing history and captured content. Open Google Drive for desktop to see upload progress."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            // Optional AES-256-GCM Backup Encryption
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(
+                        backups.encryptionEnabled ? "Backup encryption enabled (AES-256-GCM)" : "Backup encryption off",
+                        systemImage: backups.encryptionEnabled ? "lock.shield.fill" : "lock.open"
+                    )
+                    .foregroundStyle(backups.encryptionEnabled ? .green : .primary)
+                    Text(
+                        backups.encryptionEnabled
+                            ? "Archives are encrypted as .\(BackupCrypto.fileExtension) files using your Keychain passphrase."
+                            : "ZIP backups are unencrypted. Enable encryption to protect private browsing history in cloud folders."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if backups.encryptionEnabled {
+                    Button("Change Passphrase…") {
+                        passphraseDraft = ""
+                        passphraseConfirm = ""
+                        passphraseError = nil
+                        showPassphraseSheet = true
+                    }
+                    Button("Disable") {
+                        backups.disableEncryption()
+                    }
+                } else {
+                    Button("Set Passphrase…") {
+                        passphraseDraft = ""
+                        passphraseConfirm = ""
+                        passphraseError = nil
+                        showPassphraseSheet = true
+                    }
+                }
+            }
+            .disabled(backups.isBusy || backups.restorePending)
 
             if backups.restorePending {
                 HStack {
@@ -97,10 +127,49 @@ struct BackupSettingsSection: View {
             }
             .disabled(backups.isBusy || backups.restorePending)
 
-            Button("Restore…") { backups.chooseRestore() }
+            Button("Restore from Folder or Encrypted Backup…") { backups.chooseRestore() }
                 .disabled(backups.isBusy || backups.restorePending)
         }
         .onAppear { backups.refreshDriveAccounts() }
+        .sheet(isPresented: $showPassphraseSheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("Encrypt backups with a passphrase", systemImage: "lock.shield.fill")
+                    .font(.title3.weight(.semibold))
+                Text("Your passphrase is saved in macOS Keychain for automatic backups. Keep a copy somewhere safe — Lumen cannot recover encrypted backups without it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("Passphrase (min 6 characters)", text: $passphraseDraft)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Confirm passphrase", text: $passphraseConfirm)
+                    .textFieldStyle(.roundedBorder)
+                if let passphraseError {
+                    Text(passphraseError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { showPassphraseSheet = false }
+                    Button("Save Passphrase") {
+                        guard passphraseDraft.count >= 6 else {
+                            passphraseError = "Passphrase must be at least 6 characters."
+                            return
+                        }
+                        guard passphraseDraft == passphraseConfirm else {
+                            passphraseError = "Passphrases do not match."
+                            return
+                        }
+                        if backups.setEncryptionPassphrase(passphraseDraft) {
+                            showPassphraseSheet = false
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(24)
+            .frame(width: 400)
+        }
     }
 
     @ViewBuilder

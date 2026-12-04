@@ -183,6 +183,8 @@ struct FocusSession: Identifiable, Codable, Hashable, Sendable {
     var endAt: Date?
     var plannedDuration: TimeInterval
     var status: FocusSessionStatus
+    var projectName: String?
+    var tag: String?
 
     init(
         id: UUID = UUID(),
@@ -190,7 +192,9 @@ struct FocusSession: Identifiable, Codable, Hashable, Sendable {
         startAt: Date = .now,
         endAt: Date? = nil,
         plannedDuration: TimeInterval = 25 * 60,
-        status: FocusSessionStatus = .active
+        status: FocusSessionStatus = .active,
+        projectName: String? = nil,
+        tag: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -198,6 +202,20 @@ struct FocusSession: Identifiable, Codable, Hashable, Sendable {
         self.endAt = endAt
         self.plannedDuration = plannedDuration
         self.status = status
+        self.projectName = projectName
+        self.tag = tag
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        startAt = try c.decode(Date.self, forKey: .startAt)
+        endAt = try c.decodeIfPresent(Date.self, forKey: .endAt)
+        plannedDuration = try c.decode(TimeInterval.self, forKey: .plannedDuration)
+        status = try c.decode(FocusSessionStatus.self, forKey: .status)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+        tag = try c.decodeIfPresent(String.self, forKey: .tag)
     }
 
     var scheduledEndAt: Date {

@@ -477,6 +477,299 @@ enum AnalyticsService {
         let end = min(segment.endAt ?? now, dayEnd)
         return max(0, end.timeIntervalSince(start))
     }
+
+    /// Hourly active, deep work, and distraction totals for a single day (for Swift Charts).
+    static func hourlyRollups(
+        for analytics: DayAnalytics,
+        calendar: Calendar = .current,
+        now: Date = .now
+    ) -> [HourlyRollup] {
+        var active = Array(repeating: 0.0, count: 24)
+        var focused = Array(repeating: 0.0, count: 24)
+        var distraction = Array(repeating: 0.0, count: 24)
+
+        for segment in analytics.segments where !segment.isIdle {
+            let start = max(segment.startAt, analytics.dayStart)
+            let end = min(segment.endAt ?? now, analytics.dayEnd)
+            guard end > start else { continue }
+            var cursor = start
+            while cursor < end {
+                let hour = calendar.component(.hour, from: cursor)
+                let nextHour = calendar.date(byAdding: .hour, value: 1, to: calendar.dateInterval(of: .hour, for: cursor)?.start ?? cursor)
+                    ?? cursor.addingTimeInterval(3600)
+                let chunkEnd = min(end, nextHour)
+                let dur = max(0, chunkEnd.timeIntervalSince(cursor))
+                if (0..<24).contains(hour) {
+                    active[hour] += dur
+                    if isFocusedWork(segment) {
+                        focused[hour] += dur
+                    } else if segment.sessionKind == .distraction || segment.category == .entertainment {
+                        distraction[hour] += dur
+                    }
+                }
+                if chunkEnd <= cursor { break }
+                cursor = chunkEnd
+            }
+        }
+        return (0..<24).map { hour in
+            HourlyRollup(
+                hour: hour,
+                activeDuration: active[hour],
+                focusedDuration: focused[hour],
+                distractionDuration: distraction[hour]
+            )
+        }
+    }
+
+    static func analyzePeriod(
+        range: AnalyticsRange,
+        anchorDay: Date,
+        customStart: Date? = nil,
+        customEnd: Date? = nil,
+        segments all: [ActivitySegment],
+        focusSessions: [FocusSession] = [],
+        calendar: Calendar = .current,
+        now: Date = .now
+    ) -> PeriodAnalytics {
+        let endDay = calendar.startOfDay(for: customEnd ?? anchorDay)
+        let dayCount: Int
+        let startDay: Date
+        switch range {
+        case .day:
+            dayCount = 1
+            startDay = calendar.startOfDay(for: anchorDay)
+        case .week:
+            dayCount = 7
+            startDay = calendar.date(byAdding: .day, value: -6, to: endDay) ?? endDay
+        case .month:
+            dayCount = 30
+            startDay = calendar.date(byAdding: .day, value: -29, to: endDay) ?? endDay
+        case .custom:
+            let s = calendar.startOfDay(for: customStart ?? endDay)
+            let clampedStart = min(s, endDay)
+            startDay = clampedStart
+            let diff = calendar.dateComponents([.day], from: clampedStart, to: endDay).day ?? 0
+            dayCount = max(1, min(365, diff + 1))
+        }
+
+        let rangeEnd = calendar.date(byAdding: .day, value: dayCount, to: startDay) ?? startDay.addingTimeInterval(86400 * Double(dayCount))
+        let inRangeSegments = all
+            .filter { ActivityStore.overlaps($0, start: startDay, end: rangeEnd, now: now) }
+            .sorted { $0.startAt < $1.startAt }
+
+        var dailyRollups: [DailyRollup] = []
+        var totalActive: TimeInterval = 0
+        var totalIdle: TimeInterval = 0
+        var totalDeepWork: TimeInterval = 0
+        var totalDistraction: TimeInterval = 0
+        var totalSwitches = 0
+        var focusWeightedSum = 0.0
+        var focusWeightDays = 0.0
+
+        var appDurations: [String: (name: String, duration: TimeInterval, categoryDurations: [ActivityCategory: TimeInterval])] = [:]
+        var domainDurations: [String: (duration: TimeInterval, visits: Int)] = [:]
+        var categoryDurations: [ActivityCategory: TimeInterval] = [:]
+
+        for offset in 0..<dayCount {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: startDay) else { continue }
+            let dayResult = analyze(
+                day: day,
+                segments: inRangeSegments,
+                focusSessions: focusSessions,
+                calendar: calendar,
+                now: now
+            )
+            let dayDistraction = dayResult.segments
+                .filter { !$0.isIdle && ($0.sessionKind == .distraction || $0.category == .entertainment) }
+                .reduce(0.0) { $0 + clippedDuration($1, dayStart: dayResult.dayStart, dayEnd: dayResult.dayEnd, now: now) }
+
+            dailyRollups.append(
+                DailyRollup(
+                    dayStart: dayResult.dayStart,
+                    activeDuration: dayResult.activeDuration,
+                    idleDuration: dayResult.idleDuration,
+                    deepWorkDuration: dayResult.deepWorkDuration,
+                    distractionDuration: dayDistraction,
+                    focusScore: dayResult.focusScore,
+                    contextSwitches: dayResult.contextSwitches
+                )
+            )
+            totalActive += dayResult.activeDuration
+            totalIdle += dayResult.idleDuration
+            totalDeepWork += dayResult.deepWorkDuration
+            totalDistraction += dayDistraction
+            totalSwitches += dayResult.contextSwitches
+            if dayResult.activeDuration > 0 {
+                focusWeightedSum += dayResult.focusScore
+                focusWeightDays += 1
+            }
+
+            for app in dayResult.appUsages {
+                var entry = appDurations[app.bundleIdentifier] ?? (app.appName, 0, [:])
+                entry.name = app.appName
+                entry.duration += app.duration
+                entry.categoryDurations[app.category, default: 0] += app.duration
+                appDurations[app.bundleIdentifier] = entry
+            }
+            for site in dayResult.domainUsages {
+                var entry = domainDurations[site.domain] ?? (0, 0)
+                entry.duration += site.duration
+                entry.visits += site.visitCount
+                domainDurations[site.domain] = entry
+            }
+            for cat in dayResult.categoryUsages {
+                categoryDurations[cat.category, default: 0] += cat.duration
+            }
+        }
+
+        let apps = appDurations.map { bundle, info -> AppUsage in
+            let dominant = info.categoryDurations.max { $0.value < $1.value }?.key ?? .other
+            return AppUsage(appName: info.name, bundleIdentifier: bundle, duration: info.duration, category: dominant)
+        }.sorted { $0.duration > $1.duration }
+
+        let domains = domainDurations.map { domain, info in
+            DomainUsage(domain: domain, duration: info.duration, visitCount: info.visits)
+        }.sorted { $0.duration > $1.duration }
+
+        let categories = categoryDurations.map { CategoryUsage(category: $0.key, duration: $0.value) }
+            .sorted { $0.duration > $1.duration }
+
+        let avgFocus = focusWeightDays > 0 ? focusWeightedSum / focusWeightDays : 0
+
+        // Compute trailing 7-day baseline before `startDay` for single-day comparison.
+        var baseline: BaselineComparison?
+        if range == .day {
+            var baseActive = 0.0
+            var baseDeep = 0.0
+            var baseFocus = 0.0
+            var activeDays = 0
+            for back in 1...7 {
+                guard let prevDay = calendar.date(byAdding: .day, value: -back, to: startDay) else { continue }
+                let prev = analyze(
+                    day: prevDay,
+                    segments: all,
+                    focusSessions: focusSessions,
+                    calendar: calendar,
+                    now: now
+                )
+                if prev.activeDuration > 60 {
+                    baseActive += prev.activeDuration
+                    baseDeep += prev.deepWorkDuration
+                    baseFocus += prev.focusScore
+                    activeDays += 1
+                }
+            }
+            if activeDays > 0 {
+                let d = Double(activeDays)
+                baseline = BaselineComparison(
+                    sampleDays: activeDays,
+                    averageActiveDuration: baseActive / d,
+                    averageDeepWorkDuration: baseDeep / d,
+                    averageFocusScore: baseFocus / d
+                )
+            }
+        }
+
+        return PeriodAnalytics(
+            range: range,
+            rangeStart: startDay,
+            rangeEnd: rangeEnd,
+            dayCount: dayCount,
+            activeDuration: totalActive,
+            idleDuration: totalIdle,
+            deepWorkDuration: totalDeepWork,
+            distractionDuration: totalDistraction,
+            averageFocusScore: avgFocus,
+            contextSwitches: totalSwitches,
+            appUsages: apps,
+            domainUsages: domains,
+            categoryUsages: categories,
+            dailyRollups: dailyRollups,
+            segments: inRangeSegments,
+            topAppName: apps.first?.appName ?? "—",
+            topDomain: domains.first?.domain ?? "—",
+            sevenDayBaseline: baseline
+        )
+    }
+}
+
+enum AnalyticsRange: String, CaseIterable, Identifiable, Sendable {
+    case day
+    case week
+    case month
+    case custom
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .day: "Day"
+        case .week: "7 Days"
+        case .month: "30 Days"
+        case .custom: "Custom"
+        }
+    }
+}
+
+struct HourlyRollup: Identifiable, Sendable {
+    var id: Int { hour }
+    var hour: Int
+    var activeDuration: TimeInterval
+    var focusedDuration: TimeInterval
+    var distractionDuration: TimeInterval
+}
+
+struct DailyRollup: Identifiable, Sendable {
+    var id: Date { dayStart }
+    var dayStart: Date
+    var activeDuration: TimeInterval
+    var idleDuration: TimeInterval
+    var deepWorkDuration: TimeInterval
+    var distractionDuration: TimeInterval
+    var focusScore: Double
+    var contextSwitches: Int
+}
+
+struct BaselineComparison: Sendable {
+    var sampleDays: Int
+    var averageActiveDuration: TimeInterval
+    var averageDeepWorkDuration: TimeInterval
+    var averageFocusScore: Double
+
+    func activeDeltaPercent(current: TimeInterval) -> Int? {
+        guard averageActiveDuration > 60 else { return nil }
+        return Int(((current - averageActiveDuration) / averageActiveDuration * 100).rounded())
+    }
+
+    func deepWorkDeltaPercent(current: TimeInterval) -> Int? {
+        guard averageDeepWorkDuration > 60 else { return nil }
+        return Int(((current - averageDeepWorkDuration) / averageDeepWorkDuration * 100).rounded())
+    }
+
+    func focusScoreDelta(current: Double) -> Int {
+        Int((current - averageFocusScore).rounded())
+    }
+}
+
+struct PeriodAnalytics: Sendable {
+    var range: AnalyticsRange
+    var rangeStart: Date
+    var rangeEnd: Date
+    var dayCount: Int
+    var activeDuration: TimeInterval
+    var idleDuration: TimeInterval
+    var deepWorkDuration: TimeInterval
+    var distractionDuration: TimeInterval
+    var averageFocusScore: Double
+    var contextSwitches: Int
+    var appUsages: [AppUsage]
+    var domainUsages: [DomainUsage]
+    var categoryUsages: [CategoryUsage]
+    var dailyRollups: [DailyRollup]
+    var segments: [ActivitySegment]
+    var topAppName: String
+    var topDomain: String
+    var sevenDayBaseline: BaselineComparison?
 }
 
 enum DurationFormat {

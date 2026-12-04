@@ -4,6 +4,8 @@ struct AppsView: View {
     @Environment(AppState.self) private var appState
     @State private var query = ""
 
+    private var isSingleDay: Bool { appState.selectedRange == .day }
+
     var body: some View {
         @Bindable var appState = appState
 
@@ -12,14 +14,17 @@ struct AppsView: View {
                 Text("Apps")
                     .font(.largeTitle.weight(.semibold))
                 Spacer()
-                DayPickerBar(day: $appState.selectedDay) { appState.selectDay($0) }
+                AnalyticsRangePicker()
+                if appState.selectedRange != .custom {
+                    DayPickerBar(day: $appState.selectedDay) { appState.selectDay($0) }
+                }
             }
             .padding(20)
 
             Divider()
 
-            if let analytics = appState.analytics {
-                let filtered = analytics.appUsages.filter {
+            if let sourceApps = currentApps, let totalActive = currentActiveDuration {
+                let filtered = sourceApps.filter {
                     query.isEmpty || $0.appName.localizedCaseInsensitiveContains(query)
                         || $0.bundleIdentifier.localizedCaseInsensitiveContains(query)
                 }
@@ -29,41 +34,95 @@ struct AppsView: View {
                         symbol: "square.grid.2x2",
                         title: "No apps",
                         message: query.isEmpty
-                            ? "App usage for this day will show up here."
+                            ? "App usage for this period will show up here."
                             : "No apps match “\(query)”."
                     )
                 } else {
                     List {
                         ForEach(Array(filtered.enumerated()), id: \.element.id) { index, app in
-                            HStack(spacing: 14) {
-                                Text("\(index + 1)")
-                                    .font(.headline.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
-                                    .frame(width: 28, alignment: .trailing)
+                            Button {
+                                appState.drillDownToTimeline(
+                                    appName: app.appName,
+                                    bundleIdentifier: app.bundleIdentifier
+                                )
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text("\(index + 1)")
+                                        .font(.headline.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 28, alignment: .trailing)
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(app.appName)
-                                        .font(.body.weight(.semibold))
-                                    Text(app.bundleIdentifier)
-                                        .font(.caption)
+                                    AppIconView(
+                                        bundleIdentifier: app.bundleIdentifier,
+                                        category: app.category,
+                                        size: 26
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(app.appName)
+                                            .font(.body.weight(.semibold))
+                                        Text(app.bundleIdentifier)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    CategoryBadge(category: app.category)
+
+                                    Text(DurationFormat.compact(app.duration))
+                                        .font(.body.monospacedDigit().weight(.medium))
+                                        .frame(width: 90, alignment: .trailing)
+
+                                    Text(shareLabel(app.duration, total: totalActive))
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                        .frame(width: 48, alignment: .trailing)
                                 }
-
-                                Spacer()
-
-                                CategoryBadge(category: app.category)
-
-                                Text(DurationFormat.compact(app.duration))
-                                    .font(.body.monospacedDigit().weight(.medium))
-                                    .frame(width: 90, alignment: .trailing)
-
-                                Text(shareLabel(app.duration, total: analytics.activeDuration))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 48, alignment: .trailing)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.vertical, 6)
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Show in Timeline") {
+                                    appState.drillDownToTimeline(
+                                        appName: app.appName,
+                                        bundleIdentifier: app.bundleIdentifier
+                                    )
+                                }
+                                Divider()
+                                Menu("Override Category") {
+                                    ForEach(ActivityCategory.allCases) { category in
+                                        Button(category.displayName) {
+                                            let rule = ClassificationRule(
+                                                name: app.appName,
+                                                target: .app,
+                                                pattern: app.bundleIdentifier,
+                                                category: category
+                                            )
+                                            appState.saveClassificationRule(rule)
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("Exclude App (Do Not Record)") {
+                                    let rule = PrivacyExclusionRule(
+                                        target: .app,
+                                        pattern: app.bundleIdentifier,
+                                        mode: .ignoreCompletely
+                                    )
+                                    appState.saveExclusionRule(rule)
+                                }
+                                Button("Hide Window Titles (App Only)") {
+                                    let rule = PrivacyExclusionRule(
+                                        target: .app,
+                                        pattern: app.bundleIdentifier,
+                                        mode: .appOnly
+                                    )
+                                    appState.saveExclusionRule(rule)
+                                }
+                            }
                         }
                     }
                     .listStyle(.inset)
@@ -76,6 +135,16 @@ struct AppsView: View {
         // Attached to the container, not the list: when a query matched nothing the
         // search field disappeared along with the list, stranding the user.
         .searchable(text: $query, prompt: "Filter apps")
+    }
+
+    private var currentApps: [AppUsage]? {
+        if isSingleDay { return appState.analytics?.appUsages }
+        return appState.periodAnalytics?.appUsages
+    }
+
+    private var currentActiveDuration: TimeInterval? {
+        if isSingleDay { return appState.analytics?.activeDuration }
+        return appState.periodAnalytics?.activeDuration
     }
 
     private func shareLabel(_ part: TimeInterval, total: TimeInterval) -> String {

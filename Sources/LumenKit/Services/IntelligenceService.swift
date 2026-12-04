@@ -49,6 +49,9 @@ final class IntelligenceService {
     /// Optional predicate used by the periodic loop to skip background cycles
     /// when tracking is paused or the user is idle.
     @ObservationIgnored var shouldSkipAutomaticCycle: (() -> Bool)?
+    /// Optional local LLM service for enhanced daily summaries & action/idea extraction.
+    @ObservationIgnored var localLLM: LocalLLMService?
+    private(set) var lastRunUsedLLM = false
 
     private let store: ActivityStore
     private let capture: any ContentCapturing
@@ -185,11 +188,13 @@ final class IntelligenceService {
             // 1) Classify day segments off the main actor.
             progressLabel = "Updating classifications…"
             let contentByID = try await store.contentMap(for: daySegments.map(\.id))
+            let rules = try await store.allClassificationRules()
+            let exclusions = try await store.allExclusionRules()
             let patches = await Task.detached(priority: .utility) {
                 var resultPatches: [ActivityStore.ClassificationPatch] = []
-                for segment in daySegments where !segment.isIdle {
+                for segment in daySegments where !segment.isIdle && !segment.isManual {
                     if Task.isCancelled { break }
-                    let result = SessionClassifier.classify(segment, contentText: contentByID[segment.id]?.text)
+                    let result = SessionClassifier.classify(segment, contentText: contentByID[segment.id]?.text, rules: rules)
                     if segment.category != result.category
                         || segment.sessionKind != result.kind
                         || segment.topics != result.topics {
@@ -211,8 +216,13 @@ final class IntelligenceService {
             // 2) Capture content for eligible browser segments.
             if mode == .full || (mode == .automatic && autoCaptureEnabled && !isTrackingPaused) {
                 progressLabel = "Capturing page content…"
-                let candidates = daySegments.filter {
-                    Self.shouldCapture($0, mode: mode, minimumDuration: minimumCaptureDuration)
+                let candidates = daySegments.filter { seg in
+                    guard Self.shouldCapture(seg, mode: mode, minimumDuration: minimumCaptureDuration) else {
+                        return false
+                    }
+                    return !exclusions.contains {
+                        $0.matches(bundleIdentifier: seg.bundleIdentifier, appName: seg.appName, domain: seg.domain)
+                    }
                 }
                 let batch = candidates.sorted { $0.duration > $1.duration }.prefix(mode == .full ? 25 : 6)
                 for candidate in batch {
@@ -251,7 +261,7 @@ final class IntelligenceService {
             progressLabel = "Generating insights…"
             let refreshed = try await store.segments(from: dayStart, to: dayEnd)
             let contentMap = try await store.contentMap(for: refreshed.map(\.id))
-            let analysis = await Task.detached(priority: .utility) {
+            var analysis = await Task.detached(priority: .utility) {
                 InsightEngine.analyze(
                     dayStart: dayStart,
                     dayEnd: dayEnd,
@@ -260,6 +270,67 @@ final class IntelligenceService {
                 )
             }.value
             try Task.checkCancellation()
+
+            // Optional local LLM enhancement (Ollama on localhost only).
+            lastRunUsedLLM = false
+            if let localLLM, localLLM.isEnabled, !refreshed.isEmpty {
+                progressLabel = "Enhancing with local LLM…"
+                if let enhanced = await localLLM.enhance(segments: refreshed, contentBySegment: contentMap) {
+                    lastRunUsedLLM = true
+                    var mergedInsights = analysis.insights
+                    var mergedReport = analysis.report
+                    if let summary = enhanced.learningSummary {
+                        mergedReport.learningSummary = summary
+                        if let idx = mergedInsights.firstIndex(where: { $0.kind == .learningSummary }) {
+                            mergedInsights[idx].body = summary
+                        } else {
+                            mergedInsights.insert(
+                                InsightRecord(
+                                    dayStart: dayStart,
+                                    kind: .learningSummary,
+                                    title: "Learning summary",
+                                    body: summary,
+                                    confidence: 0.9,
+                                    topics: Array(mergedReport.interests.prefix(5).map(\.topic)),
+                                    sourceSegmentIDs: []
+                                ),
+                                at: 0
+                            )
+                        }
+                    }
+                    for action in enhanced.actionItems {
+                        if !mergedInsights.contains(where: { $0.kind == .actionItem && $0.title.caseInsensitiveCompare(action) == .orderedSame }) {
+                            let record = InsightRecord(
+                                dayStart: dayStart,
+                                kind: .actionItem,
+                                title: action,
+                                body: "Suggested by local LLM",
+                                confidence: 0.85,
+                                topics: [],
+                                sourceSegmentIDs: []
+                            )
+                            mergedInsights.append(record)
+                            mergedReport.actionItems.append(record)
+                        }
+                    }
+                    for idea in enhanced.ideas {
+                        if !mergedInsights.contains(where: { $0.kind == .idea && $0.title.caseInsensitiveCompare(idea) == .orderedSame }) {
+                            let record = InsightRecord(
+                                dayStart: dayStart,
+                                kind: .idea,
+                                title: idea,
+                                body: "Suggested by local LLM",
+                                confidence: 0.82,
+                                topics: [],
+                                sourceSegmentIDs: []
+                            )
+                            mergedInsights.append(record)
+                            mergedReport.ideas.append(record)
+                        }
+                    }
+                    analysis = (mergedReport, mergedInsights)
+                }
+            }
 
             try await store.replaceGeneratedInsights(dayStart: dayStart, with: analysis.insights)
 
@@ -333,7 +404,8 @@ final class IntelligenceService {
         updated.contentStatus = artifact.status
         if artifact.status == .ready {
             updated.contentSummary = InsightEngine.summarizeText(artifact.text, maxSentences: 2)
-            let result = SessionClassifier.classify(updated, contentText: artifact.text)
+            let rules = (try? store.allClassificationRules()) ?? []
+            let result = SessionClassifier.classify(updated, contentText: artifact.text, rules: rules)
             updated.sessionKind = result.kind
             updated.topics = result.topics
             updated.category = result.category

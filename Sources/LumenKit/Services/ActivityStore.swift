@@ -15,6 +15,8 @@ actor ActivityStore {
     private(set) var focusSessions: [FocusSession] = []
     private var dismissedInsightKeys: Set<String> = []
     private(set) var mutedTopics: Set<String> = []
+    private(set) var classificationRules: [ClassificationRule] = []
+    private(set) var exclusionRules: [PrivacyExclusionRule] = []
     private(set) var installationID: String = ""
 
     static var defaultDirectory: URL {
@@ -36,6 +38,8 @@ actor ActivityStore {
         case focusSessions = "focus-sessions.json"
         case dismissedInsights = "dismissed-insights.json"
         case mutedTopics = "muted-topics.json"
+        case rules = "rules.json"
+        case exclusions = "exclusions.json"
     }
 
     /// Bumped on every mutation of a segment. Callers that derive a write from an
@@ -140,6 +144,8 @@ actor ActivityStore {
         focusSessions = try read([FocusSession].self, from: .focusSessions) ?? []
         dismissedInsightKeys = try read(Set<String>.self, from: .dismissedInsights) ?? []
         mutedTopics = try read(Set<String>.self, from: .mutedTopics) ?? []
+        classificationRules = try read([ClassificationRule].self, from: .rules) ?? []
+        exclusionRules = try read([PrivacyExclusionRule].self, from: .exclusions) ?? []
         segmentRevisions = [:]
         for segment in segments { segmentRevisions[segment.id] = 1 }
 
@@ -485,6 +491,27 @@ actor ActivityStore {
         )
     }
 
+    func periodAnalytics(
+        range: AnalyticsRange,
+        anchorDay: Date,
+        customStart: Date? = nil,
+        customEnd: Date? = nil,
+        calendar: Calendar = .current,
+        now: Date = .now
+    ) throws -> PeriodAnalytics {
+        try loadIfNeeded()
+        return AnalyticsService.analyzePeriod(
+            range: range,
+            anchorDay: anchorDay,
+            customStart: customStart,
+            customEnd: customEnd,
+            segments: segments,
+            focusSessions: focusSessions,
+            calendar: calendar,
+            now: now
+        )
+    }
+
     struct BehaviourInputs: Sendable {
         var todayAnalytics: DayAnalytics
         var interests: [InterestSignal]
@@ -811,6 +838,340 @@ actor ActivityStore {
         }
         persistTags()
         if segmentsMutated { persistSegments() }
+    }
+
+    func updateTag(id: UUID, name: String, colorHex: String) throws {
+        try loadIfNeeded()
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        guard let index = tags.firstIndex(where: { $0.id == id }) else { return }
+        let oldName = tags[index].name
+        // Avoid duplicate tag names (other than self).
+        if tags.enumerated().contains(where: { $0.offset != index && $0.element.name.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+            return
+        }
+        tags[index].name = cleaned
+        tags[index].colorHex = colorHex
+        persistTags()
+
+        if oldName != cleaned {
+            var segmentsMutated = false
+            for segIdx in segments.indices {
+                var replaced = false
+                var nextTags: [String] = []
+                for existing in segments[segIdx].tags {
+                    if existing.caseInsensitiveCompare(oldName) == .orderedSame {
+                        replaced = true
+                        if !nextTags.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+                            nextTags.append(cleaned)
+                        }
+                    } else if !nextTags.contains(where: { $0.caseInsensitiveCompare(existing) == .orderedSame }) {
+                        nextTags.append(existing)
+                    }
+                }
+                if replaced {
+                    segments[segIdx].tags = nextTags
+                    bumpRevision(segments[segIdx].id)
+                    segmentsMutated = true
+                }
+            }
+            if segmentsMutated { persistSegments() }
+        }
+    }
+
+    // MARK: - Timeline Editing & Manual Blocks
+
+    func deleteSegments(ids: Set<UUID>) throws {
+        try loadIfNeeded()
+        guard !ids.isEmpty else { return }
+        let beforeCount = segments.count
+        segments.removeAll { ids.contains($0.id) }
+        guard segments.count != beforeCount else { return }
+        for id in ids { segmentRevisions.removeValue(forKey: id) }
+        persistSegments()
+
+        let contentBefore = contents.count
+        contents.removeAll { ids.contains($0.segmentID) }
+        if contents.count != contentBefore { persistContents() }
+    }
+
+    /// Merges selected segments into a single combined segment spanning earliest start
+    /// to latest end, combining tags, topics, and notes.
+    @discardableResult
+    func mergeSegments(ids: Set<UUID>) throws -> ActivitySegment? {
+        try loadIfNeeded()
+        let matching = segments
+            .filter { ids.contains($0.id) && !$0.isIdle }
+            .sorted { $0.startAt < $1.startAt }
+        guard matching.count >= 2 else { return nil }
+
+        // Pick dominant segment by longest duration for primary metadata.
+        let primary = matching.max(by: { $0.duration < $1.duration }) ?? matching[0]
+        let earliestStart = matching.map(\.startAt).min() ?? primary.startAt
+        let hasOpen = matching.contains { $0.endAt == nil }
+        let latestEnd: Date? = hasOpen ? nil : matching.compactMap(\.endAt).max()
+        let latestObserved = matching.compactMap(\.lastObservedAt).max() ?? latestEnd ?? earliestStart
+
+        var combinedTags: [String] = []
+        for seg in matching {
+            for tag in seg.tags where !combinedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                combinedTags.append(tag)
+            }
+        }
+        var combinedTopics: [String] = []
+        for seg in matching {
+            for topic in seg.topics where !combinedTopics.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) {
+                combinedTopics.append(topic)
+            }
+        }
+        let combinedNotes = matching
+            .map { $0.notes.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        var merged = ActivitySegment(
+            startAt: earliestStart,
+            endAt: latestEnd,
+            lastObservedAt: latestObserved,
+            appName: primary.appName,
+            bundleIdentifier: primary.bundleIdentifier,
+            windowTitle: primary.windowTitle,
+            urlString: primary.urlString,
+            domain: primary.domain,
+            isIdle: false,
+            category: primary.category,
+            notes: combinedNotes,
+            tags: combinedTags,
+            sessionKind: primary.sessionKind,
+            topics: Array(combinedTopics.prefix(8)),
+            contentStatus: primary.contentStatus,
+            contentSummary: primary.contentSummary,
+            isManual: matching.allSatisfy(\.isManual)
+        )
+        let classified = SessionClassifier.classify(merged, extractTopics: false, rules: classificationRules)
+        merged.category = classified.category
+        merged.sessionKind = classified.kind
+
+        let removedIDs = Set(matching.map(\.id))
+        segments.removeAll { removedIDs.contains($0.id) }
+        for id in removedIDs { segmentRevisions.removeValue(forKey: id) }
+        segments.append(merged)
+        segments.sort { $0.startAt < $1.startAt }
+        segmentRevisions[merged.id] = 1
+        persistSegments()
+        return merged
+    }
+
+    func addTag(_ name: String, toSegmentIDs ids: Set<UUID>) throws {
+        try loadIfNeeded()
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !ids.isEmpty else { return }
+        var mutated = false
+        for index in segments.indices where ids.contains(segments[index].id) {
+            if !segments[index].tags.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+                segments[index].tags.append(cleaned)
+                bumpRevision(segments[index].id)
+                mutated = true
+            }
+        }
+        if mutated { persistSegments() }
+        try upsertTag(name: cleaned)
+    }
+
+    @discardableResult
+    func insertManualSegment(
+        title: String,
+        startAt: Date,
+        endAt: Date,
+        category: ActivityCategory,
+        sessionKind: SessionKind,
+        tags: [String] = [],
+        notes: String = ""
+    ) throws -> ActivitySegment {
+        try loadIfNeeded()
+        let safeEnd = max(endAt, startAt.addingTimeInterval(60))
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTags = tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let segment = ActivitySegment(
+            startAt: startAt,
+            endAt: safeEnd,
+            lastObservedAt: safeEnd,
+            appName: cleanedTitle.isEmpty ? "Offline Block" : cleanedTitle,
+            bundleIdentifier: "lumen.manual",
+            windowTitle: cleanedTitle,
+            isIdle: false,
+            category: category,
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: cleanedTags,
+            sessionKind: sessionKind,
+            isManual: true
+        )
+        segments.append(segment)
+        segments.sort { $0.startAt < $1.startAt }
+        segmentRevisions[segment.id] = 1
+        persistSegments()
+        for tag in cleanedTags {
+            try upsertTag(name: tag)
+        }
+        return segment
+    }
+
+    func appendNote(_ note: String, to segmentID: UUID) throws {
+        try loadIfNeeded()
+        let cleaned = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let index = segments.firstIndex(where: { $0.id == segmentID })
+        else { return }
+        let existing = segments[index].notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        segments[index].notes = existing.isEmpty ? cleaned : "\(existing)\n\(cleaned)"
+        bumpRevision(segmentID)
+        persistSegments()
+    }
+
+    // MARK: - Classification & Privacy Rules
+
+    func allClassificationRules() throws -> [ClassificationRule] {
+        try loadIfNeeded()
+        return classificationRules
+    }
+
+    func upsertClassificationRule(_ rule: ClassificationRule) throws {
+        try loadIfNeeded()
+        if let index = classificationRules.firstIndex(where: { $0.id == rule.id }) {
+            classificationRules[index] = rule
+        } else {
+            classificationRules.insert(rule, at: 0)
+        }
+        persistRules()
+    }
+
+    func deleteClassificationRule(id: UUID) throws {
+        try loadIfNeeded()
+        classificationRules.removeAll { $0.id == id }
+        persistRules()
+    }
+
+    func allExclusionRules() throws -> [PrivacyExclusionRule] {
+        try loadIfNeeded()
+        return exclusionRules
+    }
+
+    func upsertExclusionRule(_ rule: PrivacyExclusionRule) throws {
+        try loadIfNeeded()
+        if let index = exclusionRules.firstIndex(where: { $0.id == rule.id }) {
+            exclusionRules[index] = rule
+        } else {
+            exclusionRules.insert(rule, at: 0)
+        }
+        persistExclusions()
+    }
+
+    func deleteExclusionRule(id: UUID) throws {
+        try loadIfNeeded()
+        exclusionRules.removeAll { $0.id == id }
+        persistExclusions()
+    }
+
+    func matchingExclusion(bundleIdentifier: String, appName: String, domain: String?) throws -> ExclusionMode? {
+        try loadIfNeeded()
+        // If any enabled rule says ignoreCompletely, that takes precedence over appOnly.
+        var matchedAppOnly = false
+        for rule in exclusionRules where rule.matches(bundleIdentifier: bundleIdentifier, appName: appName, domain: domain) {
+            if rule.mode == .ignoreCompletely { return .ignoreCompletely }
+            matchedAppOnly = true
+        }
+        return matchedAppOnly ? .appOnly : nil
+    }
+
+    /// Re-applies classification rules to segments in a time range.
+    @discardableResult
+    func reclassifySegments(from start: Date, to end: Date) throws -> Int {
+        try loadIfNeeded()
+        let contentBySeg = try contentMap(for: segments.map(\.id))
+        var updatedCount = 0
+        for index in segments.indices {
+            let seg = segments[index]
+            guard !seg.isIdle, !seg.isManual, Self.overlaps(seg, start: start, end: end) else { continue }
+            let result = SessionClassifier.classify(
+                seg,
+                contentText: contentBySeg[seg.id]?.text,
+                extractTopics: false,
+                rules: classificationRules
+            )
+            if seg.category != result.category || seg.sessionKind != result.kind {
+                segments[index].category = result.category
+                segments[index].sessionKind = result.kind
+                bumpRevision(seg.id)
+                updatedCount += 1
+            }
+        }
+        if updatedCount > 0 { persistSegments() }
+        return updatedCount
+    }
+
+    // MARK: - Global Cross-Day Search
+
+    func search(query: String, limit: Int = 120) throws -> GlobalSearchResults {
+        try loadIfNeeded()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return GlobalSearchResults(query: "", segments: [], insights: [], captures: [])
+        }
+        let tokens = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        func matchesAll(_ fields: [String]) -> Bool {
+            let blob = fields.joined(separator: " ").lowercased()
+            return tokens.allSatisfy { blob.contains($0) }
+        }
+
+        let matchedSegments = segments
+            .filter { seg in
+                guard !seg.isIdle else { return false }
+                return matchesAll([
+                    seg.appName,
+                    seg.bundleIdentifier,
+                    seg.windowTitle,
+                    seg.domain ?? "",
+                    seg.urlString ?? "",
+                    seg.notes,
+                    seg.contentSummary ?? "",
+                    seg.tags.joined(separator: " "),
+                    seg.topics.joined(separator: " "),
+                    seg.category.displayName,
+                ])
+            }
+            .sorted { $0.startAt > $1.startAt }
+            .prefix(limit)
+
+        let matchedInsights = insightRecords
+            .filter { insight in
+                matchesAll([
+                    insight.title,
+                    insight.body,
+                    insight.topics.joined(separator: " "),
+                ])
+            }
+            .sorted { $0.dayStart > $1.dayStart }
+            .prefix(max(30, limit / 2))
+
+        let matchedCaptures = contents
+            .filter { artifact in
+                matchesAll([
+                    artifact.title,
+                    artifact.urlString ?? "",
+                    artifact.text,
+                ])
+            }
+            .sorted { $0.fetchedAt > $1.fetchedAt }
+            .prefix(max(30, limit / 2))
+
+        return GlobalSearchResults(
+            query: trimmed,
+            segments: Array(matchedSegments),
+            insights: Array(matchedInsights),
+            captures: Array(matchedCaptures)
+        )
     }
 
     // MARK: - Snapshots
@@ -1199,6 +1560,8 @@ actor ActivityStore {
         try decode([FocusSession].self, StoreFile.focusSessions.rawValue)
         try decode(Set<String>.self, StoreFile.dismissedInsights.rawValue)
         try decode(Set<String>.self, StoreFile.mutedTopics.rawValue)
+        try decode([ClassificationRule].self, StoreFile.rules.rawValue)
+        try decode([PrivacyExclusionRule].self, StoreFile.exclusions.rawValue)
         let meta = directory.appendingPathComponent(metaFileName)
         if fm.fileExists(atPath: meta.path) {
             let version = try decoder.decode(StoreMeta.self, from: Data(contentsOf: meta)).schemaVersion
@@ -1219,6 +1582,8 @@ actor ActivityStore {
     private func persistFocusSessions() { markDirty(.focusSessions) }
     private func persistDismissedInsightKeys() { markDirty(.dismissedInsights) }
     private func persistMutedTopics() { markDirty(.mutedTopics) }
+    private func persistRules() { markDirty(.rules) }
+    private func persistExclusions() { markDirty(.exclusions) }
 
     private func bumpRevision(_ id: UUID) {
         segmentRevisions[id, default: 0] += 1
@@ -1353,6 +1718,8 @@ actor ActivityStore {
         case .focusSessions: try write(focusSessions, to: file.rawValue)
         case .dismissedInsights: try write(dismissedInsightKeys, to: file.rawValue)
         case .mutedTopics: try write(mutedTopics, to: file.rawValue)
+        case .rules: try write(classificationRules, to: file.rawValue)
+        case .exclusions: try write(exclusionRules, to: file.rawValue)
         }
     }
 

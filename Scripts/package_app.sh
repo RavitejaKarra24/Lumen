@@ -92,6 +92,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>CFBundleIconFile</key><string>Icon</string>
+    <key>NSCalendarsUsageDescription</key><string>Lumen optionally reads your calendar to label scheduled meetings and pause distraction alerts while you are in a call.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>Lumen optionally reads your calendar to label scheduled meetings and pause distraction alerts while you are in a call.</string>
     <key>BuildTimestamp</key><string>${BUILD_TIMESTAMP}</string>
     <key>GitCommit</key><string>${GIT_COMMIT}</string>
 </dict>

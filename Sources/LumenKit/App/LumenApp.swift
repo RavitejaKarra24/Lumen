@@ -115,6 +115,22 @@ struct LumenApp: App {
                 Button("Export Sessions CSV to Downloads") {
                     appState.exportReportToDownloads(format: .csv)
                 }
+
+                Button("Export 7-Day Digest to Downloads") {
+                    appState.exportWeeklyDigestToDownloads(days: 7)
+                }
+
+                Divider()
+
+                Button("Search History") {
+                    appState.selectedSidebar = .search
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+
+                Button("Quick Note to Current Session") {
+                    appState.showQuickNoteSheet = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
             }
             CommandMenu("Tracking") {
                 Button(appState.recorder.isRunning ? "Pause Tracking" : "Resume Tracking") {
@@ -125,6 +141,14 @@ struct LumenApp: App {
                     }
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                Menu("Pause For…") {
+                    Button("15 Minutes") { appState.pauseTracking(for: 15 * 60) }
+                    Button("30 Minutes") { appState.pauseTracking(for: 30 * 60) }
+                    Button("1 Hour") { appState.pauseTracking(for: 60 * 60) }
+                    Button("Until Tomorrow") { appState.pauseUntilTomorrow() }
+                }
+                .disabled(!appState.recorder.isRunning)
 
                 Button("Run Intelligence") {
                     Task { await appState.runIntelligence() }
@@ -159,12 +183,12 @@ struct LumenApp: App {
         } label: {
             Label(appState.menuBarTitle, systemImage: appState.menuBarSymbol)
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView()
                 .environment(appState)
-                .frame(minWidth: 580, minHeight: 540)
+                .frame(minWidth: 720, minHeight: 560)
         }
     }
 }
@@ -203,6 +227,10 @@ struct RootView: View {
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: warning.id)
             }
         }
+        .sheet(isPresented: $appState.showQuickNoteSheet) {
+            QuickNoteSheet()
+                .environment(appState)
+        }
     }
 
     @ViewBuilder
@@ -212,6 +240,8 @@ struct RootView: View {
             TodayView()
         case .timeline:
             ActivityTimelineView()
+        case .search:
+            SearchView()
         case .apps:
             AppsView()
         case .websites:
@@ -351,5 +381,42 @@ struct DistractionToast: View {
                 .strokeBorder((warning.severity == .critical ? Color.red : Color.orange).opacity(0.35), lineWidth: 1)
         }
         .padding(.horizontal, 24)
+    }
+}
+
+struct QuickNoteSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Quick note", systemImage: "note.text.badge.plus")
+                .font(.title3.weight(.semibold))
+            Text("Attached to your active (or most recent) session. Prefix with “TODO:” or “Idea:” to extract into Intelligence.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.body)
+                .frame(minHeight: 90)
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save Note") {
+                    let note = text
+                    Task {
+                        _ = await appState.addQuickNoteToCurrentSession(note)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 420)
     }
 }
